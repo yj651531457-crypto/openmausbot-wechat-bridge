@@ -23,6 +23,13 @@ import {
   formatNotificationForWeChat,
   shouldForwardNotification,
 } from '../src/omb-watcher.js';
+import {
+  collectContextFeeds,
+  evaluateProactiveGate,
+  hasActiveProactiveTasks,
+  isInQuietHours,
+  parseProactiveReply,
+} from '../src/proactive.js';
 import { prependPushContext } from '../src/push-context.js';
 import { drainOutboxFiles, enqueueOutboxMessage } from '../src/storage.js';
 
@@ -274,5 +281,135 @@ test('enqueueOutboxMessage & drainOutboxFiles preserve attachment-only pushes', 
     assert.deepEqual(items[0].attachments, [{ kind: 'image', filePath: 'C:\\temp\\x.png' }]);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('isInQuietHours handles both same-day (01:00-09:30) and cross-midnight (23:00-08:00)', () => {
+  // 02:30 Asia/Shanghai
+  const t0230 = Date.parse('2026-12-02T02:30:00+08:00');
+  const t0930 = Date.parse('2026-12-02T09:30:00+08:00');
+  const t0030 = Date.parse('2026-12-02T00:30:00+08:00');
+  assert.equal(isInQuietHours(t0230, '01:00', '09:30', 'Asia/Shanghai'), true);
+  assert.equal(isInQuietHours(t0930, '01:00', '09:30', 'Asia/Shanghai'), false);
+  assert.equal(isInQuietHours(t0030, '01:00', '09:30', 'Asia/Shanghai'), false);
+
+  const t2330 = Date.parse('2026-12-02T23:30:00+08:00');
+  assert.equal(isInQuietHours(t2330, '23:00', '08:00', 'Asia/Shanghai'), true);
+  assert.equal(isInQuietHours(t0230, '23:00', '08:00', 'Asia/Shanghai'), true);
+  assert.equal(isInQuietHours(t0930, '23:00', '08:00', 'Asia/Shanghai'), false);
+});
+
+test('evaluateProactiveGate enforces quiet hours, cooldown, unreplied mute, and manual force', () => {
+  const baseConfig = {
+    proactiveEnabled: true,
+    proactiveTimezone: 'Asia/Shanghai',
+    proactiveQuietStart: '01:00',
+    proactiveQuietEnd: '09:30',
+    proactiveBriefTime: '10:30',
+    proactiveDailyLimit: 0,
+    proactiveActiveCooldownMin: 15,
+    proactiveMaxUnreplied: 2,
+    proactiveUnrepliedGapMin: 120,
+  };
+  const makeState = (overrides = {}) => ({
+    proactive: {
+      enabled: true,
+      last_user_msg_at: 0,
+      last_wakeup_at: 0,
+      last_proactive_sent_at: 0,
+      next_checkin_at: 1,
+      last_brief_day: '2026-12-02',
+      today_day: '2026-12-02',
+      today_sent_count: 0,
+      unreplied_count: 0,
+      ...overrides,
+    },
+  });
+
+  const t1100 = Date.parse('2026-12-02T11:00:00+08:00');
+  const t0300 = Date.parse('2026-12-02T03:00:00+08:00');
+
+  // Quiet hours
+  assert.equal(
+    evaluateProactiveGate({ config: baseConfig, state: makeState(), now: t0300 }).reason,
+    'quiet_hours'
+  );
+
+  // Recent chat cooldown (10 min ago)
+  assert.equal(
+    evaluateProactiveGate({
+      config: baseConfig,
+      state: makeState({ last_user_msg_at: t1100 - 10 * 60000 }),
+      now: t1100,
+    }).reason,
+    'recent_chat'
+  );
+
+  // Morning brief triggers once after 10:30
+  const briefRes = evaluateProactiveGate({
+    config: baseConfig,
+    state: makeState({ last_brief_day: '2026-12-01' }),
+    now: t1100,
+  });
+  assert.equal(briefRes.shouldWake, true);
+  assert.equal(briefRes.mode, 'morning_brief');
+
+  // 2 unreplied without board tasks -> muted
+  assert.equal(
+    evaluateProactiveGate({
+      config: baseConfig,
+      state: makeState({ unreplied_count: 2 }),
+      now: t1100,
+      hasPendingBoardTasks: false,
+    }).reason,
+    'muted_no_board_tasks'
+  );
+
+  // 2 unreplied WITH board tasks -> wakes silently (canMessageUser=false)
+  const silentRes = evaluateProactiveGate({
+    config: baseConfig,
+    state: makeState({ unreplied_count: 2 }),
+    now: t1100,
+    hasPendingBoardTasks: true,
+  });
+  assert.equal(silentRes.shouldWake, true);
+  assert.equal(silentRes.canMessageUser, false);
+
+  // Force override
+  const manualRes = evaluateProactiveGate({
+    config: baseConfig,
+    state: makeState({ unreplied_count: 2 }),
+    now: t0300,
+    force: true,
+  });
+  assert.equal(manualRes.shouldWake, true);
+  assert.equal(manualRes.canMessageUser, true);
+  assert.equal(manualRes.mode, 'manual');
+});
+
+test('parseProactiveReply, collectContextFeeds, and hasActiveProactiveTasks work as expected', () => {
+  assert.equal(parseProactiveReply('[SILENT]').silent, true);
+  assert.equal(parseProactiveReply('  [SILENT] \n').silent, true);
+  assert.equal(parseProactiveReply('').silent, true);
+  assert.deepEqual(parseProactiveReply('刚看完今天的新闻'), {
+    silent: false,
+    text: '刚看完今天的新闻',
+  });
+
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-ws-'));
+  try {
+    fs.mkdirSync(path.join(tmpWs, 'context-feeds'), { recursive: true });
+    fs.writeFileSync(path.join(tmpWs, 'context-feeds', 'README.md'), 'ignore me');
+    fs.writeFileSync(path.join(tmpWs, 'context-feeds', 'wechat.md'), '今天群里讨论了新项目');
+    fs.writeFileSync(
+      path.join(tmpWs, 'PROACTIVE.md'),
+      '# Board\n\n## 正在跟进的事项\n- 跟进 API 配额问题\n'
+    );
+    assert.equal(hasActiveProactiveTasks(tmpWs), true);
+    const feeds = collectContextFeeds(tmpWs);
+    assert.ok(feeds.includes('今天群里讨论了新项目'));
+    assert.ok(!feeds.includes('ignore me'));
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });

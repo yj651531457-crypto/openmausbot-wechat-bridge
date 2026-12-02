@@ -56,6 +56,7 @@
 
 - `/new` 或 `/reset`：开启全新对话上下文
 - `/status`：查看桥接运行时长、OpenMausBot 在线状态、当前会话与待补发队列
+- `/proactive`（`/proactive on` / `off` / `now`）：查看或控制 Boss 主动巡检与主动聊天模式
 - `/help`：查看快捷指令与支持的消息类型
 
 ## 安全说明

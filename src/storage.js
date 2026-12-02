@@ -81,6 +81,43 @@ export function saveCredentials(creds) {
   return payload;
 }
 
+function defaultProactiveState() {
+  return {
+    enabled: true,
+    last_user_msg_at: 0,
+    last_wakeup_at: 0,
+    last_proactive_sent_at: 0,
+    next_checkin_at: 0,
+    last_brief_day: '',
+    today_day: '',
+    today_sent_count: 0,
+    unreplied_count: 0,
+    proactive_thread_day: '',
+    proactive_thread_id: '',
+  };
+}
+
+function normalizeProactiveState(raw) {
+  const d = defaultProactiveState();
+  if (!raw || typeof raw !== 'object') return d;
+  return {
+    enabled: raw.enabled !== false,
+    last_user_msg_at: typeof raw.last_user_msg_at === 'number' ? raw.last_user_msg_at : 0,
+    last_wakeup_at: typeof raw.last_wakeup_at === 'number' ? raw.last_wakeup_at : 0,
+    last_proactive_sent_at:
+      typeof raw.last_proactive_sent_at === 'number' ? raw.last_proactive_sent_at : 0,
+    next_checkin_at: typeof raw.next_checkin_at === 'number' ? raw.next_checkin_at : 0,
+    last_brief_day: typeof raw.last_brief_day === 'string' ? raw.last_brief_day : '',
+    today_day: typeof raw.today_day === 'string' ? raw.today_day : '',
+    today_sent_count: typeof raw.today_sent_count === 'number' ? raw.today_sent_count : 0,
+    unreplied_count: typeof raw.unreplied_count === 'number' ? raw.unreplied_count : 0,
+    proactive_thread_day:
+      typeof raw.proactive_thread_day === 'string' ? raw.proactive_thread_day : '',
+    proactive_thread_id:
+      typeof raw.proactive_thread_id === 'string' ? raw.proactive_thread_id : '',
+  };
+}
+
 export function loadState() {
   const defaults = {
     get_updates_buf: '',
@@ -91,6 +128,7 @@ export function loadState() {
     seen_notif_ids: [],
     pending_pushes: [],
     unacknowledged_pushes: [],
+    proactive: defaultProactiveState(),
   };
   if (!fs.existsSync(STATE_FILE)) return defaults;
   try {
@@ -112,6 +150,7 @@ export function loadState() {
       unacknowledged_pushes: Array.isArray(parsed.unacknowledged_pushes)
         ? parsed.unacknowledged_pushes.slice(-MAX_UNACK_PUSHES)
         : [],
+      proactive: normalizeProactiveState(parsed.proactive),
     };
   } catch {
     return defaults;
@@ -136,6 +175,7 @@ export function saveState(state) {
     unacknowledged_pushes: Array.isArray(state.unacknowledged_pushes)
       ? state.unacknowledged_pushes.slice(-MAX_UNACK_PUSHES)
       : [],
+    proactive: normalizeProactiveState(state.proactive),
   };
   atomicWriteJson(STATE_FILE, normalized, false);
   return normalized;

@@ -69,6 +69,12 @@ export function loadConfig() {
     throw new Error('OMB_BOT_API_KEY is missing or placeholder in .env');
   }
 
+  const proactiveMinIntervalMin = Math.max(5, intEnv('PROACTIVE_MIN_INTERVAL_MIN', 30));
+  const proactiveMaxIntervalMin = Math.max(
+    proactiveMinIntervalMin,
+    intEnv('PROACTIVE_MAX_INTERVAL_MIN', 90)
+  );
+
   return {
     projectRoot: PROJECT_ROOT,
     dataDir: DATA_DIR,
@@ -83,6 +89,9 @@ export function loadConfig() {
     ombMessagesDbPath:
       (process.env.OMB_MESSAGES_DB_PATH || '').trim() ||
       path.join(os.homedir(), '.openmausbot', 'messages.db'),
+    ombWorkspaceDir:
+      (process.env.OMB_WORKSPACE_DIR || '').trim() ||
+      path.join(os.homedir(), '.openmausbot', 'workspaces', ombBotId),
     ombWatchIntervalMs: Math.max(1000, intEnv('OMB_WATCH_INTERVAL_MS', 5000)),
     outboxPollIntervalMs: Math.max(500, intEnv('OUTBOX_POLL_INTERVAL_MS', 1000)),
     debounceMs: Math.max(0, intEnv('DEBOUNCE_MS', 1500)),
@@ -90,6 +99,17 @@ export function loadConfig() {
     bubbleDelayMaxMs: Math.max(intEnv('BUBBLE_DELAY_MIN_MS', 300), intEnv('BUBBLE_DELAY_MAX_MS', 500)),
     slowNoticeFirstMs: Math.max(5000, intEnv('SLOW_NOTICE_1_MS', 45000)),
     slowNoticeSecondMs: Math.max(10000, intEnv('SLOW_NOTICE_2_MS', 120000)),
+    proactiveEnabled: process.env.PROACTIVE_ENABLED !== 'false',
+    proactiveTimezone: (process.env.PROACTIVE_TIMEZONE || 'Asia/Shanghai').trim(),
+    proactiveQuietStart: (process.env.PROACTIVE_QUIET_START || '01:00').trim(),
+    proactiveQuietEnd: (process.env.PROACTIVE_QUIET_END || '09:30').trim(),
+    proactiveBriefTime: (process.env.PROACTIVE_BRIEF_TIME || '10:30').trim(),
+    proactiveMinIntervalMin,
+    proactiveMaxIntervalMin,
+    proactiveDailyLimit: intEnv('PROACTIVE_DAILY_LIMIT', 0),
+    proactiveActiveCooldownMin: intEnv('PROACTIVE_ACTIVE_COOLDOWN_MIN', 15),
+    proactiveMaxUnreplied: Math.max(1, intEnv('PROACTIVE_MAX_UNREPLIED', 2)),
+    proactiveUnrepliedGapMin: intEnv('PROACTIVE_UNREPLIED_GAP_MIN', 120),
     ilinkBaseUrl: (process.env.ILINK_BASE_URL || 'https://ilinkai.weixin.qq.com').replace(/\/+$/, ''),
     ilinkPollTimeoutMs: Math.max(5000, intEnv('ILINK_POLL_TIMEOUT_MS', 35000)),
     ilinkChannelVersion: (process.env.ILINK_CHANNEL_VERSION || '1.0.0').trim(),

@@ -14,6 +14,15 @@ import {
   SessionExpiredError,
 } from './ilink.js';
 import { pollOpenMausBotNotifications } from './omb-watcher.js';
+import {
+  buildProactivePrompt,
+  collectContextFeeds,
+  evaluateProactiveGate,
+  getZonedParts,
+  hasActiveProactiveTasks,
+  parseProactiveReply,
+  pickNextCheckinAt,
+} from './proactive.js';
 import { prependPushContext } from './push-context.js';
 import {
   drainOutboxFiles,
@@ -129,13 +138,16 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
   let sendChain = Promise.resolve();
   let outboxTimer = null;
   let ombWatchTimer = null;
+  let proactiveTimer = null;
   let outboxBusy = false;
   let ombWatchBusy = false;
+  let proactiveBusy = false;
 
   function stopTimers() {
     if (debounceTimer) clearTimeout(debounceTimer);
     if (outboxTimer) clearInterval(outboxTimer);
     if (ombWatchTimer) clearInterval(ombWatchTimer);
+    if (proactiveTimer) clearInterval(proactiveTimer);
   }
 
   const stopSignalHandler = (sig) => {
@@ -478,11 +490,149 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
     }, config.debounceMs);
   }
 
-  // Initialize OpenMausBot watcher anchor if first run
+  // Initialize OpenMausBot watcher & proactive checkin anchors if first run
+  let initChanged = false;
   if (!state.last_notif_at) {
     state.last_notif_at = Date.now();
+    initChanged = true;
+  }
+  if (!state.proactive.next_checkin_at) {
+    state.proactive.next_checkin_at = pickNextCheckinAt(
+      Date.now(),
+      config.proactiveMinIntervalMin,
+      config.proactiveMaxIntervalMin
+    );
+    initChanged = true;
+  }
+  if (initChanged) {
     saveState(state);
   }
+
+  async function runProactiveTick({ force = false } = {}) {
+    if (stopped || proactiveBusy) return;
+    if (!force && (processing || pendingTexts.length > 0)) return;
+    proactiveBusy = true;
+
+    try {
+      const now = Date.now();
+      const hasPendingBoardTasks = hasActiveProactiveTasks(config.ombWorkspaceDir);
+      const gate = evaluateProactiveGate({
+        config,
+        state,
+        now,
+        force,
+        hasPendingBoardTasks,
+      });
+
+      if (gate.mode === 'periodic_checkin' || (!gate.shouldWake && now >= state.proactive.next_checkin_at)) {
+        state.proactive.next_checkin_at = pickNextCheckinAt(
+          now,
+          config.proactiveMinIntervalMin,
+          config.proactiveMaxIntervalMin
+        );
+        saveState(state);
+      }
+
+      if (!gate.shouldWake) {
+        return;
+      }
+
+      const bossOk = await checkBossReachable();
+      if (!bossOk) {
+        logger.warn(`Proactive wakeup skipped (${gate.mode}): OpenMausBot 127.0.0.1:8800 unreachable`);
+        if (force && state.context_token) {
+          await enqueueSend(() =>
+            sendMessage(
+              creds,
+              config,
+              creds.ilink_user_id,
+              state.context_token,
+              'OpenMausBot 本地服务暂不可达，请确认电脑端已启动。'
+            )
+          ).catch(() => {});
+        }
+        return;
+      }
+
+      if (state.proactive.proactive_thread_day !== gate.parts.day) {
+        state.proactive.proactive_thread_day = gate.parts.day;
+        state.proactive.proactive_thread_id = '';
+      }
+
+      const feedsText = collectContextFeeds(config.ombWorkspaceDir);
+      const prompt = buildProactivePrompt({
+        mode: gate.mode,
+        canMessageUser: gate.canMessageUser,
+        timeLabel: gate.parts.label,
+        lastUserMsgAt: state.proactive.last_user_msg_at,
+        unrepliedCount: state.proactive.unreplied_count,
+        workspaceDir: config.ombWorkspaceDir,
+        feedsText,
+      });
+
+      logger.info(
+        `Waking Boss for proactive ${gate.mode} (canMessageUser=${gate.canMessageUser})`
+      );
+      const result = await callBoss({
+        config,
+        message: prompt,
+        threadId: state.proactive.proactive_thread_id,
+        logger,
+      });
+
+      state.proactive.last_wakeup_at = Date.now();
+      if (result.thread) {
+        state.proactive.proactive_thread_id = result.thread;
+      }
+      if (gate.mode === 'morning_brief') {
+        state.proactive.last_brief_day = gate.parts.day;
+      }
+      saveState(state);
+
+      const parsed = parseProactiveReply(result.reply);
+      if (parsed.silent) {
+        logger.info(`Proactive wakeup completed silently (mode=${gate.mode})`);
+        if (force && state.context_token) {
+          await enqueueSend(() =>
+            sendMessage(
+              creds,
+              config,
+              creds.ilink_user_id,
+              state.context_token,
+              '刚刚巡检了一圈，目前一切正常，没有需要特别打扰你的新事项。'
+            )
+          ).catch(() => {});
+        }
+        return;
+      }
+
+      const delivered = await enqueueSend(() =>
+        tryDeliverProactivePush({
+          id: `proactive-${Date.now()}`,
+          text: parsed.text,
+          source: `proactive:${gate.mode}`,
+          created_at: Date.now(),
+        })
+      );
+
+      if (delivered) {
+        state.proactive.today_sent_count += 1;
+        state.proactive.unreplied_count += 1;
+        state.proactive.last_proactive_sent_at = Date.now();
+        saveState(state);
+      }
+    } catch (err) {
+      logger.warn(`Proactive tick error: ${err.message}`);
+    } finally {
+      proactiveBusy = false;
+    }
+  }
+
+  proactiveTimer = setInterval(() => {
+    runProactiveTick({ force: false }).catch((err) => {
+      logger.warn(`Proactive timer error: ${err.message}`);
+    });
+  }, 60000);
 
   // Channel B: Outbox CLI watcher
   outboxTimer = setInterval(() => {
@@ -579,6 +729,8 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           state.context_token = msg.context_token;
           awaitingFreshToken = false;
         }
+        state.proactive.last_user_msg_at = Date.now();
+        state.proactive.unreplied_count = 0;
         saveState(state);
 
         if (state.pending_pushes.length > 0) {
@@ -620,6 +772,9 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             '可用快捷指令：',
             '• /new 或 /reset — 开启全新对话',
             '• /status — 查看桥接与 Boss 连接状态',
+            '• /proactive — 查看主动模式状态',
+            '• /proactive on / off — 开启或暂停主动找你/巡检',
+            '• /proactive now — 立刻唤醒 Boss 巡检一次',
             '• /help — 查看本帮助',
             '',
             '支持发送：文字、语音（自动转文字）、图片、各类文件；Boss 也能主动推送消息、图片和文件给你。',
@@ -627,6 +782,80 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           await enqueueSend(() =>
             sendMessage(creds, config, creds.ilink_user_id, state.context_token, helpText)
           ).catch(() => {});
+          continue;
+        }
+
+        if (text === '/proactive' || text === '/proactive status') {
+          const p = state.proactive;
+          const nextLabel = p.next_checkin_at
+            ? getZonedParts(p.next_checkin_at, config.proactiveTimezone).label
+            : '待安排';
+          const statusMsg = [
+            `Boss 主动模式：${config.proactiveEnabled && p.enabled ? '已开启' : '已暂停'}`,
+            `• 安静时段：${config.proactiveQuietStart}–${config.proactiveQuietEnd}`,
+            `• 晨间简报：每天 ${config.proactiveBriefTime} 左右（今日${p.last_brief_day === getZonedParts(Date.now(), config.proactiveTimezone).day ? '已发' : '待发'}）`,
+            `• 巡检频率：每 ${config.proactiveMinIntervalMin}–${config.proactiveMaxIntervalMin} 分钟随机一次`,
+            `• 今日主动开口：${p.today_sent_count} 次`,
+            `• 连续未回复计数：${p.unreplied_count}/${config.proactiveMaxUnreplied}`,
+            `• 下次预计巡检：${nextLabel}`,
+            '',
+            '可用子指令：/proactive on | /proactive off | /proactive now',
+          ].join('\n');
+          await enqueueSend(() =>
+            sendMessage(creds, config, creds.ilink_user_id, state.context_token, statusMsg)
+          ).catch(() => {});
+          continue;
+        }
+
+        if (text === '/proactive on') {
+          state.proactive.enabled = true;
+          state.proactive.unreplied_count = 0;
+          state.proactive.next_checkin_at = pickNextCheckinAt(
+            Date.now(),
+            config.proactiveMinIntervalMin,
+            config.proactiveMaxIntervalMin
+          );
+          saveState(state);
+          await enqueueSend(() =>
+            sendMessage(
+              creds,
+              config,
+              creds.ilink_user_id,
+              state.context_token,
+              '已开启 Boss 主动模式。'
+            )
+          ).catch(() => {});
+          continue;
+        }
+
+        if (text === '/proactive off') {
+          state.proactive.enabled = false;
+          saveState(state);
+          await enqueueSend(() =>
+            sendMessage(
+              creds,
+              config,
+              creds.ilink_user_id,
+              state.context_token,
+              '已暂停 Boss 主动巡检与主动搭话（你随时发消息我仍会正常回复）。'
+            )
+          ).catch(() => {});
+          continue;
+        }
+
+        if (text === '/proactive now') {
+          await enqueueSend(() =>
+            sendMessage(
+              creds,
+              config,
+              creds.ilink_user_id,
+              state.context_token,
+              '正在唤醒 Boss 做一次主动巡检，稍等片刻…'
+            )
+          ).catch(() => {});
+          runProactiveTick({ force: true }).catch((err) => {
+            logger.warn(`Manual proactive tick error: ${err.message}`);
+          });
           continue;
         }
 
