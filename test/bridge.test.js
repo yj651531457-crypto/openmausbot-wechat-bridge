@@ -8,6 +8,7 @@ import {
   cleanMarkdownForWeChat,
   extractReplyAttachments,
   packBubblesToLimit,
+  replaceWeChatShortcodes,
   splitIntoWeChatBubbles,
   splitMessageChunks,
 } from '../src/format.js';
@@ -534,4 +535,70 @@ test('packBubblesToLimit keeps <=6 bubbles untouched and packs 45-item news into
   const tightened = packBubblesToLimit(['第一段', '第二段', '第三段'], 1, 1900);
   assert.equal(tightened.length, 1);
   assert.equal(tightened[0], '第一段\n\n第二段\n\n第三段');
+});
+
+test('replaceWeChatShortcodes converts WeChat bracket codes to Unicode emojis while preserving unknown tags and code blocks', () => {
+  assert.equal(
+    replaceWeChatShortcodes('朋友呀[旺柴]，真拿你没办法[捂脸][破涕为笑][自定义标签]'),
+    '朋友呀🐶，真拿你没办法🤦😂[自定义标签]'
+  );
+
+  const msg = '放心吧[旺柴]\n\n```js\nconst tag = "[旺柴]";\n```\n\n搞定[OK]';
+  const bubbles = splitIntoWeChatBubbles(msg, 2000);
+  assert.deepEqual(bubbles, ['放心吧🐶', 'const tag = "[旺柴]";', '搞定👌']);
+});
+
+test('readTurnBotMessages respects minUserAt and ignores prior-turn replies', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-minuser-'));
+  const dbPath = path.join(tmpDir, 'messages.db');
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TABLE messages (
+      thread_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      at INTEGER NOT NULL,
+      role TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      text TEXT,
+      json TEXT NOT NULL,
+      PRIMARY KEY (thread_id, id)
+    )`);
+    const ins = db.prepare(
+      'INSERT INTO messages (thread_id, id, at, role, kind, text, json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    );
+    ins.run('t1', 'u0', 1000, 'user', 'text', 'old', '{}');
+    ins.run('t1', 'b0', 1100, 'bot', 'text', 'old reply', '{}');
+    db.close();
+
+    const r = readTurnBotMessages({ dbPath, threadId: 't1', minUserAt: 5000 });
+    assert.equal(r.anchorAt, 0);
+    assert.deepEqual(r.newMessages, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('isMatchingSyncDelivery normalizes Markdown in fullText when matching sync snippet', () => {
+  const syncDeliveries = [
+    { threadId: 't1', deliveredAt: 100000, snippet: '重点内容已整理完毕，请查收' },
+  ];
+  assert.equal(
+    isMatchingSyncDelivery(
+      { kind: 'done', thread_id: 't1', at: 130000, body: '摘要' },
+      '### **重点内容**已整理完毕，请查收',
+      syncDeliveries
+    ),
+    true
+  );
+});
+
+test('assertSafeOutboundPath blocks credentials.bin', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-cred-'));
+  try {
+    const binFile = path.join(tmpDir, 'credentials.bin');
+    fs.writeFileSync(binFile, 'SECRET');
+    assert.throws(() => assertSafeOutboundPath(binFile, 'file'), /敏感文件/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

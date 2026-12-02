@@ -40,6 +40,7 @@ export async function callBoss({
 
   const seenMsgIds = new Set();
   let anchorAt = 0;
+  let turnStartedAt = Date.now() - 2000;
   let streamedCount = 0;
   const streamedTexts = [];
 
@@ -49,6 +50,7 @@ export async function callBoss({
       dbPath: config.ombMessagesDbPath,
       threadId: tid,
       afterUserAt: anchorAt,
+      minUserAt: turnStartedAt,
       seenMsgIds,
       logger,
     });
@@ -63,11 +65,13 @@ export async function callBoss({
     }
   }
 
-  async function pollThreadUntilDone(tid) {
+  async function pollThreadUntilDone(tid, { stream = true } = {}) {
     const start = Date.now();
     while (Date.now() - start < config.ombMaxWaitMs) {
       await sleep(pollIntervalMs);
-      await sweepNewMessages(tid);
+      if (stream) {
+        await sweepNewMessages(tid);
+      }
 
       const res = await fetch(`${endpoint}?thread=${encodeURIComponent(tid)}`, {
         method: 'GET',
@@ -77,7 +81,9 @@ export async function callBoss({
 
       const data = await res.json().catch(() => ({}));
       if (res.status === 200 && typeof data.reply === 'string') {
-        await sweepNewMessages(tid);
+        if (stream) {
+          await sweepNewMessages(tid);
+        }
         return {
           reply: data.reply,
           thread: data.thread || tid,
@@ -158,7 +164,12 @@ export async function callBoss({
 
       if (res.status === 409 && currentThreadId) {
         logger.warn('Boss thread busy (409), waiting for active turn to finish...');
-        await pollThreadUntilDone(currentThreadId);
+        await pollThreadUntilDone(currentThreadId, { stream: false });
+        anchorAt = 0;
+        seenMsgIds.clear();
+        streamedCount = 0;
+        streamedTexts.length = 0;
+        turnStartedAt = Date.now() - 2000;
         continue;
       }
 

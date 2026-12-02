@@ -172,9 +172,10 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
     state.get_updates_buf = '';
     saveState(state);
     writeSessionExpiredNotice(err.message);
+    const loginCmdPath = path.join(config.projectRoot, 'login.cmd');
     showWindowsAlert(
       '微信 Boss 桥接需要重新登录',
-      '微信 ClawBot 会话已过期 (ret=-14)，已自动停止轮询。\n\n请双击 wechat-boss-bridge 目录下的 login.cmd 重新扫码登录。'
+      `微信 ClawBot 会话已过期 (ret=-14)，已自动停止轮询。\n\n请双击 ${loginCmdPath} 重新扫码登录。`
     );
     logger.error('===========================================================');
     logger.error('微信 ClawBot 会话已过期 (ret=-14 / errcode=-14)！');
@@ -200,6 +201,25 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
     });
   }
 
+  async function sendTrackedText(text) {
+    if (!state.context_token) return null;
+    if ((state.token_send_count || 0) >= config.ilinkTokenMaxSends) {
+      awaitingFreshToken = true;
+      throw makeQuotaDeliveryError('Local per-token quota reached', [text], []);
+    }
+    try {
+      const res = await sendMessage(creds, config, creds.ilink_user_id, state.context_token, text);
+      state.token_send_count = (state.token_send_count || 0) + 1;
+      saveState(state);
+      return res;
+    } catch (err) {
+      if (err instanceof DeliveryError) {
+        awaitingFreshToken = true;
+      }
+      throw err;
+    }
+  }
+
   async function deliverReply(
     rawReply,
     extraAttachments = [],
@@ -211,19 +231,20 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
       ...tagAttachments,
       ...(Array.isArray(extraAttachments) ? extraAttachments : []),
     ];
+    const textQuota = Math.max(1, remainingQuota - allAttachments.length);
 
     let toSend;
     if (Array.isArray(prepackedBubbles) && prepackedBubbles.length > 0) {
       toSend = packBubblesToLimit(
         prepackedBubbles,
-        Math.min(maxBubblesOverride || config.maxBubblesPerReply, remainingQuota),
+        Math.min(maxBubblesOverride || config.maxBubblesPerReply, textQuota),
         1900
       );
     } else {
       const rawBubbles = splitIntoWeChatBubbles(textWithoutTags, 1900);
       const packed = packBubblesToLimit(
         rawBubbles,
-        Math.min(maxBubblesOverride || config.maxBubblesPerReply, remainingQuota),
+        Math.min(maxBubblesOverride || config.maxBubblesPerReply, textQuota),
         1900
       );
       toSend =
@@ -367,9 +388,16 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
       return true;
     }
 
+    const tokenExpiredByAge =
+      state.token_updated_at > 0 && Date.now() - state.token_updated_at >= 24 * 3600 * 1000;
     const availableQuota =
       config.ilinkTokenMaxSends - (state.token_send_count || 0) - reservedQuota;
-    if (!state.context_token || awaitingFreshToken || (reservedQuota > 0 && availableQuota <= 0)) {
+    if (
+      !state.context_token ||
+      awaitingFreshToken ||
+      tokenExpiredByAge ||
+      (reservedQuota > 0 && availableQuota <= 0)
+    ) {
       queuePendingPush(item);
       logger.info(
         `Proactive push queued (token/quota unavailable): id=${item.id}, sendCount=${state.token_send_count || 0}`
@@ -510,15 +538,9 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           if (config.slowNoticeFirstMs > 0) {
             slowTimer1 = setTimeout(() => {
               if (stopped || approvalNotified) return;
-              enqueueSend(() =>
-                sendMessage(
-                  creds,
-                  config,
-                  creds.ilink_user_id,
-                  state.context_token,
-                  '还在处理中，稍等一下哦'
-                )
-              ).catch((e) => logger.warn(`Slow notice 1 failed: ${e.message}`));
+              enqueueSend(() => sendTrackedText('还在处理中，稍等一下哦')).catch((e) =>
+                logger.warn(`Slow notice 1 failed: ${e.message}`)
+              );
             }, config.slowNoticeFirstMs);
           }
 
@@ -526,13 +548,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             slowTimer2 = setTimeout(() => {
               if (stopped) return;
               enqueueSend(() =>
-                sendMessage(
-                  creds,
-                  config,
-                  creds.ilink_user_id,
-                  state.context_token,
-                  '这个任务稍微复杂一点，还在继续处理中，请稍候'
-                )
+                sendTrackedText('这个任务稍微复杂一点，还在继续处理中，请稍候')
               ).catch((e) => logger.warn(`Slow notice 2 failed: ${e.message}`));
             }, config.slowNoticeSecondMs);
           }
@@ -556,11 +572,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
               approvalNotified = true;
               logger.info('Boss needs desktop approval, notifying user on WeChat');
               await enqueueSend(() =>
-                sendMessage(
-                  creds,
-                  config,
-                  creds.ilink_user_id,
-                  state.context_token,
+                sendTrackedText(
                   'Boss 需要你在电脑端 OpenMausBot 点击确认授权，确认后会继续回复你。'
                 )
               ).catch((e) => logger.warn(`Approval notify failed: ${e.message}`));
@@ -605,17 +617,34 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           if (err instanceof SessionExpiredError) {
             throw err;
           }
-          logger.error(`Turn processing failed: ${err.message}`);
-          if (state.context_token) {
-            await enqueueSend(() =>
-              sendMessage(
-                creds,
-                config,
-                creds.ilink_user_id,
-                state.context_token,
-                `处理消息时遇到问题：${err.message}`
-              )
-            ).catch(() => {});
+          if (err instanceof DeliveryError) {
+            awaitingFreshToken = true;
+            const hasRemaining =
+              (Array.isArray(err.unsentBubbles) && err.unsentBubbles.length > 0) ||
+              (Array.isArray(err.unsentAttachments) && err.unsentAttachments.length > 0);
+            if (hasRemaining) {
+              queuePendingPush({
+                id: `reply-${Date.now()}`,
+                text: '',
+                bubbles: err.unsentBubbles || [],
+                attachments: err.unsentAttachments || [],
+                source: 'reply-remainder',
+                retries: 0,
+                created_at: Date.now(),
+              });
+              logger.warn(
+                `Reply hit WeChat token quota (${err.message}); queued unsent remainder for next user message.`
+              );
+            } else {
+              logger.error(`Turn delivery failed (${err.message})`);
+            }
+          } else {
+            logger.error(`Turn processing failed: ${err.message}`);
+            if (state.context_token && !awaitingFreshToken) {
+              await enqueueSend(() =>
+                sendTrackedText(`处理消息时遇到问题：${err.message}`)
+              ).catch(() => {});
+            }
           }
         } finally {
           if (slowTimer1) clearTimeout(slowTimer1);
@@ -698,13 +727,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
         logger.warn(`Proactive wakeup skipped (${gate.mode}): OpenMausBot 127.0.0.1:8800 unreachable`);
         if (force && state.context_token) {
           await enqueueSend(() =>
-            sendMessage(
-              creds,
-              config,
-              creds.ilink_user_id,
-              state.context_token,
-              'OpenMausBot 本地服务暂不可达，请确认电脑端已启动。'
-            )
+            sendTrackedText('OpenMausBot 本地服务暂不可达，请确认电脑端已启动。')
           ).catch(() => {});
         }
         return;
@@ -750,13 +773,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
         logger.info(`Proactive wakeup completed silently (mode=${gate.mode})`);
         if (force && state.context_token) {
           await enqueueSend(() =>
-            sendMessage(
-              creds,
-              config,
-              creds.ilink_user_id,
-              state.context_token,
-              '刚刚巡检了一圈，目前一切正常，没有需要特别打扰你的新事项。'
-            )
+            sendTrackedText('刚刚巡检了一圈，目前一切正常，没有需要特别打扰你的新事项。')
           ).catch(() => {});
         }
         return;
@@ -823,14 +840,9 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
         )
       ) {
         await enqueueSend(async () => {
-          await sendMessage(
-            creds,
-            config,
-            creds.ilink_user_id,
-            state.context_token,
+          await sendTrackedText(
             '快一天没在微信说话啦，随便回我个字或者表情帮我续一下微信通道哦，不然过会儿我就发不进消息了'
           );
-          state.token_send_count = (state.token_send_count || 0) + 1;
           state.last_renewal_nudge_at = Date.now();
           saveState(state);
           logger.info('Sent 20h context_token renewal nudge to WeChat');
@@ -963,33 +975,31 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
         state.proactive.unreplied_count = 0;
         saveState(state);
 
-        if (state.pending_pushes.length > 0) {
-          await enqueueSend(() => flushPendingPushes({ reservedQuota: 4 }));
-        }
-
         const { text, hasUnsupportedOnly, hasEmptyVoice } = await extractInboundContent(
           msg,
           config,
           logger
         );
+
+        if (text === '/clear' || text === '/clear-queue') {
+          state.pending_pushes = [];
+          saveState(state);
+          await enqueueSend(() => sendTrackedText('已清空待补发推送队列。')).catch(() => {});
+          continue;
+        }
+
+        if (state.pending_pushes.length > 0) {
+          await enqueueSend(() => flushPendingPushes({ reservedQuota: 4 }));
+        }
+
         if (!text) {
           if (hasEmptyVoice && state.context_token) {
             await enqueueSend(() =>
-              sendMessage(
-                creds,
-                config,
-                creds.ilink_user_id,
-                state.context_token,
-                '这条语音没识别出文字，麻烦重说或打字。'
-              )
+              sendTrackedText('这条语音没识别出文字，麻烦重说或打字。')
             ).catch(() => {});
           } else if (hasUnsupportedOnly && state.context_token) {
             await enqueueSend(() =>
-              sendMessage(
-                creds,
-                config,
-                creds.ilink_user_id,
-                state.context_token,
+              sendTrackedText(
                 '目前支持文字、语音、图片和文件消息，暂不支持视频或其他特殊消息类型。'
               )
             ).catch(() => {});
@@ -1010,24 +1020,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             '',
             '支持发送：文字、语音（自动转文字）、图片、各类文件；Boss 也能主动推送消息、图片和文件给你。',
           ].join('\n');
-          await enqueueSend(() =>
-            sendMessage(creds, config, creds.ilink_user_id, state.context_token, helpText)
-          ).catch(() => {});
-          continue;
-        }
-
-        if (text === '/clear' || text === '/clear-queue') {
-          state.pending_pushes = [];
-          saveState(state);
-          await enqueueSend(() =>
-            sendMessage(
-              creds,
-              config,
-              creds.ilink_user_id,
-              state.context_token,
-              '已清空待补发推送队列。'
-            )
-          ).catch(() => {});
+          await enqueueSend(() => sendTrackedText(helpText)).catch(() => {});
           continue;
         }
 
@@ -1047,9 +1040,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             '',
             '可用子指令：/proactive on | /proactive off | /proactive now',
           ].join('\n');
-          await enqueueSend(() =>
-            sendMessage(creds, config, creds.ilink_user_id, state.context_token, statusMsg)
-          ).catch(() => {});
+          await enqueueSend(() => sendTrackedText(statusMsg)).catch(() => {});
           continue;
         }
 
@@ -1062,15 +1053,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             config.proactiveMaxIntervalMin
           );
           saveState(state);
-          await enqueueSend(() =>
-            sendMessage(
-              creds,
-              config,
-              creds.ilink_user_id,
-              state.context_token,
-              '已开启 Boss 主动模式。'
-            )
-          ).catch(() => {});
+          await enqueueSend(() => sendTrackedText('已开启 Boss 主动模式。')).catch(() => {});
           continue;
         }
 
@@ -1078,26 +1061,14 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           state.proactive.enabled = false;
           saveState(state);
           await enqueueSend(() =>
-            sendMessage(
-              creds,
-              config,
-              creds.ilink_user_id,
-              state.context_token,
-              '已暂停 Boss 主动巡检与主动搭话（你随时发消息我仍会正常回复）。'
-            )
+            sendTrackedText('已暂停 Boss 主动巡检与主动搭话（你随时发消息我仍会正常回复）。')
           ).catch(() => {});
           continue;
         }
 
         if (text === '/proactive now') {
           await enqueueSend(() =>
-            sendMessage(
-              creds,
-              config,
-              creds.ilink_user_id,
-              state.context_token,
-              '正在唤醒 Boss 做一次主动巡检，稍等片刻…'
-            )
+            sendTrackedText('正在唤醒 Boss 做一次主动巡检，稍等片刻…')
           ).catch(() => {});
           runProactiveTick({ force: true }).catch((err) => {
             logger.warn(`Manual proactive tick error: ${err.message}`);
@@ -1119,9 +1090,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             `• 上次保活检查：${keepaliveLabel}（每 ${config.ilinkKeepaliveHours}h）`,
             `• 待补发推送：${state.pending_pushes.length} 条`,
           ].join('\n');
-          await enqueueSend(() =>
-            sendMessage(creds, config, creds.ilink_user_id, state.context_token, statusText)
-          ).catch(() => {});
+          await enqueueSend(() => sendTrackedText(statusText)).catch(() => {});
           continue;
         }
 
@@ -1135,13 +1104,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           state.unacknowledged_pushes = [];
           saveState(state);
           await enqueueSend(() =>
-            sendMessage(
-              creds,
-              config,
-              creds.ilink_user_id,
-              state.context_token,
-              '已开启新对话，接下来的消息会作为新上下文发送给 Boss。'
-            )
+            sendTrackedText('已开启新对话，接下来的消息会作为新上下文发送给 Boss。')
           ).catch((e) => logger.warn(`Send /new ack failed: ${e.message}`));
           continue;
         }

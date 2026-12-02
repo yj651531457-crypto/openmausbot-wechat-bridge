@@ -17,6 +17,7 @@ const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const SENSITIVE_BASENAMES = new Set([
   '.env',
   'credentials.json',
+  'credentials.bin',
   'bot-api.json',
   'id_rsa',
   'id_ed25519',

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { cleanMarkdownForWeChat } from './format.js';
 
 const BOSS_FORWARD_KINDS = new Set(['mention', 'brief', 'incident', 'notice', 'routine-failed']);
 const OTHER_BOT_FORWARD_KINDS = new Set(['incident', 'routine-failed']);
@@ -47,7 +48,9 @@ export function formatNotificationForWeChat(row, fullText, bossBotId) {
 
 export function isMatchingSyncDelivery(row, fullText, recentSyncDeliveries = []) {
   if (!row || row.kind !== 'done' || !Array.isArray(recentSyncDeliveries)) return false;
-  const normalizedNotif = (fullText || row.body || '').replace(/\s+/g, '').slice(0, 60);
+  const normalizedNotif = cleanMarkdownForWeChat(fullText || row.body || '')
+    .replace(/\s+/g, '')
+    .slice(0, 60);
   for (const d of recentSyncDeliveries) {
     if (!d || d.threadId !== row.thread_id) continue;
     if (typeof row.at === 'number' && Math.abs(row.at - d.deliveredAt) <= 15000) {
@@ -181,6 +184,7 @@ export function readTurnBotMessages({
   dbPath,
   threadId,
   afterUserAt = 0,
+  minUserAt = 0,
   seenMsgIds = new Set(),
   logger,
 }) {
@@ -196,11 +200,11 @@ export function readTurnBotMessages({
       const userRow = db
         .prepare(
           `SELECT at FROM messages
-           WHERE thread_id = ? AND role = 'user' AND kind = 'text'
+           WHERE thread_id = ? AND role = 'user' AND kind = 'text' AND at >= ?
            ORDER BY at DESC
            LIMIT 1`
         )
-        .get(threadId);
+        .get(threadId, minUserAt || 0);
       if (!userRow || typeof userRow.at !== 'number') {
         return { anchorAt: 0, newMessages: [] };
       }

@@ -1,3 +1,101 @@
+const WECHAT_SHORTCODE_EMOJI_MAP = {
+  '[旺柴]': '🐶',
+  '[狗头]': '🐶',
+  '[捂脸]': '🤦',
+  '[破涕为笑]': '😂',
+  '[偷笑]': '🤭',
+  '[奸笑]': '😏',
+  '[坏笑]': '😏',
+  '[微笑]': '🙂',
+  '[呲牙]': '😁',
+  '[大笑]': '😄',
+  '[哈哈]': '😄',
+  '[愉快]': '😊',
+  '[憨笑]': '😅',
+  '[苦笑]': '😅',
+  '[尴尬]': '😅',
+  '[流汗]': '😓',
+  '[大哭]': '😭',
+  '[流泪]': '😢',
+  '[委屈]': '🥺',
+  '[叹气]': '😮‍💨',
+  '[发呆]': '😶',
+  '[撇嘴]': '😒',
+  '[白眼]': '🙄',
+  '[翻白眼]': '🙄',
+  '[晕]': '😵',
+  '[惊讶]': '😲',
+  '[惊恐]': '😱',
+  '[疑问]': '🤔',
+  '[思考]': '🤔',
+  '[Emm]': '🤔',
+  '[emm]': '🤔',
+  '[得意]': '😎',
+  '[酷]': '😎',
+  '[害羞]': '😳',
+  '[脸红]': '😳',
+  '[调皮]': '😜',
+  '[机智]': '😉',
+  '[眨眼]': '😉',
+  '[皱眉]': '😟',
+  '[难过]': '😞',
+  '[生气]': '😠',
+  '[发怒]': '😡',
+  '[抓狂]': '😫',
+  '[裂开]': '🤯',
+  '[无语]': '😑',
+  '[睡]': '😴',
+  '[困]': '😪',
+  '[打哈欠]': '🥱',
+  '[抱抱]': '🤗',
+  '[拥抱]': '🤗',
+  '[亲亲]': '😘',
+  '[爱心]': '❤️',
+  '[心碎]': '💔',
+  '[比心]': '🫶',
+  '[强]': '👍',
+  '[赞]': '👍',
+  '[666]': '👍',
+  '[弱]': '👎',
+  '[握手]': '🤝',
+  '[胜利]': '✌️',
+  '[耶]': '✌️',
+  '[抱拳]': '🙏',
+  '[合十]': '🙏',
+  '[OK]': '👌',
+  '[好的]': '👌',
+  '[加油]': '💪',
+  '[加油加油]': '💪',
+  '[鼓掌]': '👏',
+  '[玫瑰]': '🌹',
+  '[庆祝]': '🎉',
+  '[烟花]': '🎆',
+  '[礼物]': '🎁',
+  '[蛋糕]': '🎂',
+  '[咖啡]': '☕',
+  '[啤酒]': '🍺',
+  '[干杯]': '🍻',
+  '[太阳]': '☀️',
+  '[月亮]': '🌙',
+  '[星星]': '⭐',
+  '[火]': '🔥',
+  '[吃瓜]': '🍉',
+  '[让我看看]': '👀',
+  '[暗中观察]': '👀',
+  '[社会社会]': '🫡',
+  '[哇]': '🤩',
+  '[嘿哈]': '😆',
+};
+
+/**
+ * Convert WeChat-proprietary bracket shortcodes (e.g. [旺柴], [捂脸]) into
+ * standard Unicode emojis because iLink Bot API renders bracket shortcodes as raw text.
+ */
+export function replaceWeChatShortcodes(text) {
+  if (!text || typeof text !== 'string') return '';
+  return text.replace(/\[[^\[\]\n]{1,12}\]/g, (token) => WECHAT_SHORTCODE_EMOJI_MAP[token] || token);
+}
+
 /**
  * Clean Markdown syntax into readable plain text paragraphs suitable for WeChat.
  */
@@ -42,6 +140,9 @@ export function cleanMarkdownForWeChat(text) {
 
   // Normalize bullet lists (- or * at line start) to clean dot
   out = out.replace(/^(\s*)[-*]\s+/gm, '$1• ');
+
+  // Convert WeChat bracket shortcodes to standard Unicode emojis
+  out = replaceWeChatShortcodes(out);
 
   // Collapse 3+ consecutive newlines to 2
   out = out.replace(/\n{3,}/g, '\n\n');
