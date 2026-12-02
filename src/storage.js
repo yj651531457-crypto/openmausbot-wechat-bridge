@@ -129,6 +129,10 @@ export function loadState() {
     seen_notif_ids: [],
     pending_pushes: [],
     unacknowledged_pushes: [],
+    token_send_count: 0,
+    token_updated_at: 0,
+    last_keepalive_at: 0,
+    last_renewal_nudge_at: 0,
     proactive: defaultProactiveState(),
   };
   if (!fs.existsSync(STATE_FILE)) return defaults;
@@ -154,6 +158,11 @@ export function loadState() {
       unacknowledged_pushes: Array.isArray(parsed.unacknowledged_pushes)
         ? parsed.unacknowledged_pushes.slice(-MAX_UNACK_PUSHES)
         : [],
+      token_send_count: typeof parsed.token_send_count === 'number' ? parsed.token_send_count : 0,
+      token_updated_at: typeof parsed.token_updated_at === 'number' ? parsed.token_updated_at : 0,
+      last_keepalive_at: typeof parsed.last_keepalive_at === 'number' ? parsed.last_keepalive_at : 0,
+      last_renewal_nudge_at:
+        typeof parsed.last_renewal_nudge_at === 'number' ? parsed.last_renewal_nudge_at : 0,
       proactive: normalizeProactiveState(parsed.proactive),
     };
   } catch {
@@ -182,6 +191,11 @@ export function saveState(state) {
     unacknowledged_pushes: Array.isArray(state.unacknowledged_pushes)
       ? state.unacknowledged_pushes.slice(-MAX_UNACK_PUSHES)
       : [],
+    token_send_count: typeof state.token_send_count === 'number' ? state.token_send_count : 0,
+    token_updated_at: typeof state.token_updated_at === 'number' ? state.token_updated_at : 0,
+    last_keepalive_at: typeof state.last_keepalive_at === 'number' ? state.last_keepalive_at : 0,
+    last_renewal_nudge_at:
+      typeof state.last_renewal_nudge_at === 'number' ? state.last_renewal_nudge_at : 0,
     proactive: normalizeProactiveState(state.proactive),
   };
   atomicWriteJson(STATE_FILE, normalized, false);

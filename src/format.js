@@ -295,3 +295,40 @@ export function extractReplyAttachments(rawText) {
 
   return { textWithoutTags, attachments };
 }
+
+/**
+ * Pack an array of bubbles so its length does not exceed `maxBubbles` when possible,
+ * greedily merging consecutive bubbles up to `maxLen` characters.
+ */
+export function packBubblesToLimit(bubbles, maxBubbles = 6, maxLen = 1900) {
+  if (!Array.isArray(bubbles) || bubbles.length === 0) return [];
+  const cap = Math.max(1, maxBubbles);
+  if (bubbles.length <= cap) return bubbles;
+
+  // Compute minimum target chunk size so total bubbles tends toward <= cap
+  const totalChars = bubbles.reduce((sum, b) => sum + b.length, 0);
+  const targetLen = Math.min(maxLen, Math.max(400, Math.ceil(totalChars / cap) + 80));
+
+  const packed = [];
+  let current = '';
+  for (let i = 0; i < bubbles.length; i++) {
+    const b = bubbles[i];
+    if (!current) {
+      current = b;
+      continue;
+    }
+    const combined = `${current}\n\n${b}`;
+    const remainingCount = bubbles.length - i;
+    const mustPackTight = packed.length + 1 + remainingCount > cap;
+    const limit = mustPackTight ? maxLen : targetLen;
+
+    if (combined.length <= limit) {
+      current = combined;
+    } else {
+      packed.push(current);
+      current = b;
+    }
+  }
+  if (current) packed.push(current);
+  return packed;
+}

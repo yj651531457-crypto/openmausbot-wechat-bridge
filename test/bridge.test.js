@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   cleanMarkdownForWeChat,
   extractReplyAttachments,
+  packBubblesToLimit,
   splitIntoWeChatBubbles,
   splitMessageChunks,
 } from '../src/format.js';
@@ -517,4 +518,20 @@ test('readTurnBotMessages streams intermediate bot segments in order without dup
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('packBubblesToLimit keeps <=6 bubbles untouched and packs 45-item news into <=6 bubbles', () => {
+  const short = ['a', 'b', 'c'];
+  assert.deepEqual(packBubblesToLimit(short, 6, 1900), short);
+
+  const newsItems = Array.from({ length: 45 }, (_, i) => `${i + 1}. 新闻标题与摘要内容：${'测试'.repeat(60)}`);
+  const packed = packBubblesToLimit(newsItems, 6, 1900);
+  assert.ok(packed.length <= 6, `Expected <=6 bubbles, got ${packed.length}`);
+  for (const b of packed) {
+    assert.ok(b.length <= 1900, `Bubble exceeded 1900 chars: ${b.length}`);
+  }
+
+  const tightened = packBubblesToLimit(['第一段', '第二段', '第三段'], 1, 1900);
+  assert.equal(tightened.length, 1);
+  assert.equal(tightened[0], '第一段\n\n第二段\n\n第三段');
 });

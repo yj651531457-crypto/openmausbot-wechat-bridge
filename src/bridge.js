@@ -1,6 +1,11 @@
 import path from 'node:path';
 import { callBoss } from './boss.js';
-import { cleanMarkdownForWeChat, extractReplyAttachments, splitIntoWeChatBubbles } from './format.js';
+import {
+  cleanMarkdownForWeChat,
+  extractReplyAttachments,
+  packBubblesToLimit,
+  splitIntoWeChatBubbles,
+} from './format.js';
 import {
   DeliveryError,
   downloadAndDecryptFile,
@@ -20,6 +25,7 @@ import {
   evaluateProactiveGate,
   getZonedParts,
   hasActiveProactiveTasks,
+  isInQuietHours,
   parseProactiveReply,
   pickNextCheckinAt,
 } from './proactive.js';
@@ -143,6 +149,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
   let outboxBusy = false;
   let ombWatchBusy = false;
   let proactiveBusy = false;
+  let keepaliveBusy = false;
 
   function stopTimers() {
     if (debounceTimer) clearTimeout(debounceTimer);
@@ -186,19 +193,65 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
     if (delayMs > 0) await sleep(delayMs);
   }
 
-  async function deliverReply(rawReply, extraAttachments = []) {
+  function makeQuotaDeliveryError(message, unsentBubbles, unsentAttachments) {
+    return Object.assign(new DeliveryError(message, -2), {
+      unsentBubbles,
+      unsentAttachments,
+    });
+  }
+
+  async function deliverReply(
+    rawReply,
+    extraAttachments = [],
+    { prepackedBubbles = null, maxBubblesOverride = null } = {}
+  ) {
+    const remainingQuota = Math.max(1, config.ilinkTokenMaxSends - (state.token_send_count || 0));
     const { textWithoutTags, attachments: tagAttachments } = extractReplyAttachments(rawReply);
-    const allAttachments = [...tagAttachments, ...(Array.isArray(extraAttachments) ? extraAttachments : [])];
-    const bubbles = splitIntoWeChatBubbles(textWithoutTags, 2000);
-    const toSend =
-      bubbles.length > 0
-        ? bubbles
-        : allAttachments.length > 0
-          ? []
-          : ['（Boss 已处理，但未返回文本内容）'];
+    const allAttachments = [
+      ...tagAttachments,
+      ...(Array.isArray(extraAttachments) ? extraAttachments : []),
+    ];
+
+    let toSend;
+    if (Array.isArray(prepackedBubbles) && prepackedBubbles.length > 0) {
+      toSend = packBubblesToLimit(
+        prepackedBubbles,
+        Math.min(maxBubblesOverride || config.maxBubblesPerReply, remainingQuota),
+        1900
+      );
+    } else {
+      const rawBubbles = splitIntoWeChatBubbles(textWithoutTags, 1900);
+      const packed = packBubblesToLimit(
+        rawBubbles,
+        Math.min(maxBubblesOverride || config.maxBubblesPerReply, remainingQuota),
+        1900
+      );
+      toSend =
+        packed.length > 0
+          ? packed
+          : allAttachments.length > 0
+            ? []
+            : ['（Boss 已处理，但未返回文本内容）'];
+    }
 
     for (let i = 0; i < toSend.length; i++) {
-      await sendMessage(creds, config, creds.ilink_user_id, state.context_token, toSend[i]);
+      if ((state.token_send_count || 0) >= config.ilinkTokenMaxSends) {
+        throw makeQuotaDeliveryError(
+          'Local per-token quota reached',
+          toSend.slice(i),
+          allAttachments
+        );
+      }
+      try {
+        await sendMessage(creds, config, creds.ilink_user_id, state.context_token, toSend[i]);
+        state.token_send_count = (state.token_send_count || 0) + 1;
+        saveState(state);
+      } catch (err) {
+        if (err instanceof DeliveryError) {
+          throw makeQuotaDeliveryError(err.message, toSend.slice(i), allAttachments);
+        }
+        throw err;
+      }
       if (i < toSend.length - 1 || allAttachments.length > 0) {
         await paceDelay();
       }
@@ -207,25 +260,44 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
     let sentAttachments = 0;
     for (let i = 0; i < allAttachments.length; i++) {
       const att = allAttachments[i];
+      if ((state.token_send_count || 0) >= config.ilinkTokenMaxSends) {
+        throw makeQuotaDeliveryError(
+          'Local per-token quota reached',
+          [],
+          allAttachments.slice(i)
+        );
+      }
       try {
         if (att.kind === 'image') {
           await sendImageMessage(creds, config, creds.ilink_user_id, state.context_token, att.filePath);
         } else {
           await sendFileMessage(creds, config, creds.ilink_user_id, state.context_token, att.filePath);
         }
+        state.token_send_count = (state.token_send_count || 0) + 1;
+        saveState(state);
         sentAttachments++;
       } catch (err) {
-        if (err instanceof SessionExpiredError || err instanceof DeliveryError) {
+        if (err instanceof SessionExpiredError) {
           throw err;
         }
+        if (err instanceof DeliveryError) {
+          throw makeQuotaDeliveryError(err.message, [], allAttachments.slice(i));
+        }
         logger.warn(`Failed to send attachment ${att.filePath}: ${err.message}`);
-        await sendMessage(
-          creds,
-          config,
-          creds.ilink_user_id,
-          state.context_token,
-          `[附件发送失败（${path.basename(att.filePath)}）：${err.message}]`
-        ).catch(() => {});
+        if ((state.token_send_count || 0) < config.ilinkTokenMaxSends) {
+          await sendMessage(
+            creds,
+            config,
+            creds.ilink_user_id,
+            state.context_token,
+            `[附件发送失败（${path.basename(att.filePath)}）：${err.message}]`
+          )
+            .then(() => {
+              state.token_send_count = (state.token_send_count || 0) + 1;
+              saveState(state);
+            })
+            .catch(() => {});
+        }
       }
       if (i < allAttachments.length - 1) {
         await paceDelay();
@@ -236,19 +308,25 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
   }
 
   function queuePendingPush(item) {
-    if (!state.pending_pushes.some((p) => p.id === item.id)) {
-      state.pending_pushes.push({
-        id: item.id,
-        text: item.text || '',
-        source: item.source || 'push',
-        attachments: Array.isArray(item.attachments) ? item.attachments : [],
-        created_at: item.created_at || Date.now(),
-      });
-      if (state.pending_pushes.length > 50) {
-        state.pending_pushes = state.pending_pushes.slice(-50);
-      }
-      saveState(state);
+    const idx = state.pending_pushes.findIndex((p) => p.id === item.id);
+    const record = {
+      id: item.id,
+      text: item.text || '',
+      source: item.source || 'push',
+      bubbles: Array.isArray(item.bubbles) ? item.bubbles : undefined,
+      attachments: Array.isArray(item.attachments) ? item.attachments : [],
+      retries: typeof item.retries === 'number' ? item.retries : 0,
+      created_at: item.created_at || Date.now(),
+    };
+    if (idx !== -1) {
+      state.pending_pushes[idx] = record;
+    } else {
+      state.pending_pushes.push(record);
     }
+    if (state.pending_pushes.length > 50) {
+      state.pending_pushes = state.pending_pushes.slice(-50);
+    }
+    saveState(state);
   }
 
   function recordUnacknowledgedPush(item) {
@@ -282,22 +360,45 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
     return sendChain;
   }
 
-  async function tryDeliverProactivePush(item, { isReplay = false } = {}) {
+  async function tryDeliverProactivePush(item, { isReplay = false, reservedQuota = 0 } = {}) {
     if (stopped) return false;
-    if (!state.context_token || awaitingFreshToken) {
+    if (isReplay && (item.retries || 0) >= 2) {
+      logger.warn(`Dropping pending push after max retries: id=${item.id}`);
+      return true;
+    }
+
+    const availableQuota =
+      config.ilinkTokenMaxSends - (state.token_send_count || 0) - reservedQuota;
+    if (!state.context_token || awaitingFreshToken || (reservedQuota > 0 && availableQuota <= 0)) {
       queuePendingPush(item);
-      logger.info(`Proactive push queued (no active context_token yet): id=${item.id}`);
+      logger.info(
+        `Proactive push queued (token/quota unavailable): id=${item.id}, sendCount=${state.token_send_count || 0}`
+      );
       return false;
     }
 
     const ageMs = Date.now() - (item.created_at || Date.now());
+    const hasPrepacked = Array.isArray(item.bubbles) && item.bubbles.length > 0;
+    const prepackedBubbles =
+      hasPrepacked && isReplay && ageMs > 5 * 60 * 1000
+        ? [`[延迟补发 · ${formatHHMM(item.created_at)}]\n${item.bubbles[0]}`, ...item.bubbles.slice(1)]
+        : hasPrepacked
+          ? item.bubbles
+          : null;
     const textToSend =
-      isReplay && ageMs > 5 * 60 * 1000 && item.text
+      !hasPrepacked && isReplay && ageMs > 5 * 60 * 1000 && item.text
         ? `[延迟补发 · ${formatHHMM(item.created_at)}]\n${item.text}`
         : item.text || '';
 
     try {
-      const { bubbleCount, sentAttachments } = await deliverReply(textToSend, item.attachments || []);
+      const { bubbleCount, sentAttachments } = await deliverReply(
+        textToSend,
+        item.attachments || [],
+        {
+          prepackedBubbles,
+          maxBubblesOverride: availableQuota > 0 ? Math.min(config.maxBubblesPerReply, availableQuota) : null,
+        }
+      );
       recordUnacknowledgedPush(item);
       logger.info(
         `Delivered proactive push to WeChat (source=${item.source}, bubbles=${bubbleCount}, attachments=${sentAttachments}, id=${item.id})`
@@ -310,10 +411,23 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
       }
       if (err instanceof DeliveryError) {
         awaitingFreshToken = true;
-        queuePendingPush(item);
-        logger.warn(
-          `Proactive push rejected (${err.message}); queued for replay on next user WeChat message.`
-        );
+        const nextRetries = (item.retries || 0) + 1;
+        const hasRemaining =
+          (Array.isArray(err.unsentBubbles) && err.unsentBubbles.length > 0) ||
+          (Array.isArray(err.unsentAttachments) && err.unsentAttachments.length > 0);
+        if (hasRemaining && nextRetries < 2) {
+          queuePendingPush({
+            ...item,
+            bubbles: err.unsentBubbles,
+            attachments: err.unsentAttachments || [],
+            retries: nextRetries,
+          });
+          logger.warn(
+            `Proactive push partial/rejected (${err.message}); queued unsent remainder (remainingBubbles=${err.unsentBubbles?.length || 0}, retry=${nextRetries}).`
+          );
+        } else {
+          logger.warn(`Proactive push dropped after retry limit (${err.message}): id=${item.id}`);
+        }
         return false;
       }
       logger.error(`Proactive push delivery error: ${err.message}`);
@@ -321,15 +435,15 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
     }
   }
 
-  async function flushPendingPushes() {
+  async function flushPendingPushes({ reservedQuota = 4 } = {}) {
     if (!state.context_token || awaitingFreshToken || state.pending_pushes.length === 0) return;
     const queue = [...state.pending_pushes];
     state.pending_pushes = [];
     saveState(state);
 
     for (let i = 0; i < queue.length; i++) {
-      const ok = await tryDeliverProactivePush(queue[i], { isReplay: true });
-      if (!ok && awaitingFreshToken) {
+      const ok = await tryDeliverProactivePush(queue[i], { isReplay: true, reservedQuota });
+      if (!ok) {
         for (let j = i + 1; j < queue.length; j++) {
           queuePendingPush(queue[j]);
         }
@@ -670,7 +784,73 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
     }
   }
 
+  async function runKeepaliveAndRenewal() {
+    if (stopped || keepaliveBusy) return;
+    keepaliveBusy = true;
+    try {
+      const now = Date.now();
+      const keepaliveMs = config.ilinkKeepaliveHours * 3600 * 1000;
+      if (now - (state.last_keepalive_at || 0) >= keepaliveMs) {
+        try {
+          await getConfig(creds, config, creds.ilink_user_id, state.context_token || '');
+          state.last_keepalive_at = now;
+          saveState(state);
+          logger.info('12h iLink keepalive health check OK');
+        } catch (err) {
+          if (err instanceof SessionExpiredError) {
+            handleSessionExpiry(err);
+            return;
+          }
+          logger.warn(`12h iLink keepalive check failed: ${err.message}`);
+        }
+      }
+
+      const nudgeHours = config.ilinkTokenRenewalNudgeHours;
+      if (
+        nudgeHours > 0 &&
+        state.context_token &&
+        !awaitingFreshToken &&
+        state.token_updated_at > 0 &&
+        now - state.token_updated_at >= nudgeHours * 3600 * 1000 &&
+        now - state.token_updated_at < 24 * 3600 * 1000 &&
+        (state.last_renewal_nudge_at || 0) < state.token_updated_at &&
+        (state.token_send_count || 0) < config.ilinkTokenMaxSends &&
+        !isInQuietHours(
+          now,
+          config.proactiveQuietStart,
+          config.proactiveQuietEnd,
+          config.proactiveTimezone
+        )
+      ) {
+        await enqueueSend(async () => {
+          await sendMessage(
+            creds,
+            config,
+            creds.ilink_user_id,
+            state.context_token,
+            '快一天没在微信说话啦，随便回我个字或者表情帮我续一下微信通道哦，不然过会儿我就发不进消息了'
+          );
+          state.token_send_count = (state.token_send_count || 0) + 1;
+          state.last_renewal_nudge_at = Date.now();
+          saveState(state);
+          logger.info('Sent 20h context_token renewal nudge to WeChat');
+        }).catch((err) => {
+          if (err instanceof SessionExpiredError) {
+            handleSessionExpiry(err);
+          } else {
+            logger.warn(`20h renewal nudge failed: ${err.message}`);
+          }
+        });
+      }
+    } finally {
+      keepaliveBusy = false;
+    }
+  }
+
   proactiveTimer = setInterval(() => {
+    runKeepaliveAndRenewal().catch((err) => {
+      logger.warn(`Keepalive timer error: ${err.message}`);
+    });
     runProactiveTick({ force: false }).catch((err) => {
       logger.warn(`Proactive timer error: ${err.message}`);
     });
@@ -775,6 +955,8 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
 
         if (typeof msg?.context_token === 'string' && msg.context_token) {
           state.context_token = msg.context_token;
+          state.token_send_count = 0;
+          state.token_updated_at = Date.now();
           awaitingFreshToken = false;
         }
         state.proactive.last_user_msg_at = Date.now();
@@ -782,7 +964,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
         saveState(state);
 
         if (state.pending_pushes.length > 0) {
-          await enqueueSend(() => flushPendingPushes());
+          await enqueueSend(() => flushPendingPushes({ reservedQuota: 4 }));
         }
 
         const { text, hasUnsupportedOnly, hasEmptyVoice } = await extractInboundContent(
@@ -823,12 +1005,28 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             '• /proactive — 查看主动模式状态',
             '• /proactive on / off — 开启或暂停主动找你/巡检',
             '• /proactive now — 立刻唤醒 Boss 巡检一次',
+            '• /clear — 清空待补发推送队列',
             '• /help — 查看本帮助',
             '',
             '支持发送：文字、语音（自动转文字）、图片、各类文件；Boss 也能主动推送消息、图片和文件给你。',
           ].join('\n');
           await enqueueSend(() =>
             sendMessage(creds, config, creds.ilink_user_id, state.context_token, helpText)
+          ).catch(() => {});
+          continue;
+        }
+
+        if (text === '/clear' || text === '/clear-queue') {
+          state.pending_pushes = [];
+          saveState(state);
+          await enqueueSend(() =>
+            sendMessage(
+              creds,
+              config,
+              creds.ilink_user_id,
+              state.context_token,
+              '已清空待补发推送队列。'
+            )
           ).catch(() => {});
           continue;
         }
@@ -909,11 +1107,16 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
 
         if (text === '/status') {
           const bossOk = await checkBossReachable();
+          const keepaliveLabel = state.last_keepalive_at
+            ? getZonedParts(state.last_keepalive_at, config.proactiveTimezone).label
+            : '待运行';
           const statusText = [
             '微信 ↔ Boss 桥接状态：运行中',
             `• 运行时长：${formatUptime(Date.now() - startedAt)}`,
             `• Boss 服务 (127.0.0.1:8800)：${bossOk ? '在线正常' : '不可达，请检查 OpenMausBot'}`,
             `• 当前对话上下文：${state.boss_thread_id ? '已连接（可发 /new 重置）' : '新会话'}`,
+            `• 当前通道配额：已发 ${state.token_send_count || 0}/${config.ilinkTokenMaxSends} 条`,
+            `• 上次保活检查：${keepaliveLabel}（每 ${config.ilinkKeepaliveHours}h）`,
             `• 待补发推送：${state.pending_pushes.length} 条`,
           ].join('\n');
           await enqueueSend(() =>
