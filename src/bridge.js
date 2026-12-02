@@ -1,0 +1,683 @@
+import path from 'node:path';
+import { callBoss } from './boss.js';
+import { extractReplyAttachments, splitIntoWeChatBubbles } from './format.js';
+import {
+  DeliveryError,
+  downloadAndDecryptFile,
+  downloadAndDecryptImage,
+  getConfig,
+  getUpdates,
+  sendFileMessage,
+  sendImageMessage,
+  sendMessage,
+  sendTyping,
+  SessionExpiredError,
+} from './ilink.js';
+import { pollOpenMausBotNotifications } from './omb-watcher.js';
+import { prependPushContext } from './push-context.js';
+import {
+  drainOutboxFiles,
+  loadState,
+  pruneOldMedia,
+  saveState,
+  showWindowsAlert,
+  writeSessionExpiredNotice,
+} from './storage.js';
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatHHMM(ts) {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatUptime(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}小时${m}分`;
+  if (m > 0) return `${m}分${s}秒`;
+  return `${s}秒`;
+}
+
+function getMessageId(msg) {
+  return msg?.message_id || msg?.msg_id || (msg?.seq !== undefined ? `seq:${msg.seq}` : '');
+}
+
+async function extractInboundContent(msg, config, logger) {
+  const items = Array.isArray(msg?.item_list) ? msg.item_list : [];
+  const parts = [];
+  let hasUnsupportedOnly = items.length > 0;
+  let hasEmptyVoice = false;
+
+  for (const item of items) {
+    if (item?.type === 1 && typeof item?.text_item?.text === 'string') {
+      hasUnsupportedOnly = false;
+      const text = item.text_item.text.trim();
+      if (text) {
+        if (item.ref_msg?.title || item.ref_msg?.message_item?.text_item?.text) {
+          const refText = item.ref_msg.message_item?.text_item?.text || item.ref_msg.title;
+          parts.push(`[引用消息: ${refText}]\n${text}`);
+        } else {
+          parts.push(text);
+        }
+      }
+    } else if (item?.type === 2 && item?.image_item) {
+      hasUnsupportedOnly = false;
+      try {
+        const imgPath = await downloadAndDecryptImage(item.image_item, config.mediaDir);
+        logger.info(`Downloaded & decrypted inbound image to ${imgPath}`);
+        parts.push(
+          `[用户发送了一张图片，已保存到本地路径: ${imgPath}，请直接读取查看]`
+        );
+      } catch (err) {
+        logger.error(`Failed to download/decrypt WeChat image: ${err.message}`);
+        parts.push('[用户发送了一张图片，但下载解密失败]');
+      }
+    } else if (item?.type === 3 && item?.voice_item) {
+      hasUnsupportedOnly = false;
+      const asrText = typeof item.voice_item.text === 'string' ? item.voice_item.text.trim() : '';
+      if (asrText) {
+        logger.info(`Received voice ASR text (${asrText.length} chars)`);
+        parts.push(`[语音消息] ${asrText}`);
+      } else {
+        hasEmptyVoice = true;
+      }
+    } else if (item?.type === 4 && item?.file_item) {
+      hasUnsupportedOnly = false;
+      try {
+        const { outPath, fileName } = await downloadAndDecryptFile(item.file_item, config.mediaDir);
+        logger.info(`Downloaded & decrypted inbound file "${fileName}" to ${outPath}`);
+        parts.push(
+          `[用户发送了一个文件「${fileName}」，已保存到本地路径: ${outPath}，请直接读取处理]`
+        );
+      } catch (err) {
+        logger.error(`Failed to download/decrypt WeChat file: ${err.message}`);
+        parts.push('[用户发送了一个文件，但下载解密失败]');
+      }
+    }
+  }
+
+  return {
+    text: parts.join('\n').trim(),
+    hasUnsupportedOnly,
+    hasEmptyVoice,
+  };
+}
+
+export async function runBridge(config, creds, logger, { isDaemon = false } = {}) {
+  logger.addSecret(creds.bot_token);
+  logger.addSecret(config.ombBotApiKey);
+  pruneOldMedia(7);
+
+  const startedAt = Date.now();
+  let state = loadState();
+  let stopped = false;
+  let pollTimeoutMs = config.ilinkPollTimeoutMs + 5000;
+  let backoffMs = 1000;
+  let awaitingFreshToken = false;
+
+  // Coalescing queue state
+  let pendingTexts = [];
+  let debounceTimer = null;
+  let processing = false;
+
+  // Serialize proactive & reply WeChat sends
+  let sendChain = Promise.resolve();
+  let outboxTimer = null;
+  let ombWatchTimer = null;
+  let outboxBusy = false;
+  let ombWatchBusy = false;
+
+  function stopTimers() {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    if (outboxTimer) clearInterval(outboxTimer);
+    if (ombWatchTimer) clearInterval(ombWatchTimer);
+  }
+
+  const stopSignalHandler = (sig) => {
+    logger.info(`Received ${sig}, shutting down bridge...`);
+    stopped = true;
+    stopTimers();
+  };
+  process.on('SIGINT', stopSignalHandler);
+  process.on('SIGTERM', stopSignalHandler);
+
+  function handleSessionExpiry(err) {
+    stopped = true;
+    stopTimers();
+    state.get_updates_buf = '';
+    saveState(state);
+    writeSessionExpiredNotice(err.message);
+    showWindowsAlert(
+      '微信 Boss 桥接需要重新登录',
+      '微信 ClawBot 会话已过期 (ret=-14)，已自动停止轮询。\n\n请双击 wechat-boss-bridge 目录下的 login.cmd 重新扫码登录。'
+    );
+    logger.error('===========================================================');
+    logger.error('微信 ClawBot 会话已过期 (ret=-14 / errcode=-14)！');
+    logger.error('已立即停止轮询并清理同步游标。');
+    logger.error('请运行 login.cmd（或 node src/index.js --login）重新扫码登录。');
+    logger.error('===========================================================');
+    if (!isDaemon) {
+      process.exitCode = 1;
+    }
+  }
+
+  async function paceDelay() {
+    const minDelay = config.bubbleDelayMinMs ?? 300;
+    const maxDelay = config.bubbleDelayMaxMs ?? 500;
+    const delayMs = minDelay + Math.floor(Math.random() * (maxDelay - minDelay + 1));
+    if (delayMs > 0) await sleep(delayMs);
+  }
+
+  async function deliverReply(rawReply, extraAttachments = []) {
+    const { textWithoutTags, attachments: tagAttachments } = extractReplyAttachments(rawReply);
+    const allAttachments = [...tagAttachments, ...(Array.isArray(extraAttachments) ? extraAttachments : [])];
+    const bubbles = splitIntoWeChatBubbles(textWithoutTags, 2000);
+    const toSend =
+      bubbles.length > 0
+        ? bubbles
+        : allAttachments.length > 0
+          ? []
+          : ['（Boss 已处理，但未返回文本内容）'];
+
+    for (let i = 0; i < toSend.length; i++) {
+      await sendMessage(creds, config, creds.ilink_user_id, state.context_token, toSend[i]);
+      if (i < toSend.length - 1 || allAttachments.length > 0) {
+        await paceDelay();
+      }
+    }
+
+    let sentAttachments = 0;
+    for (let i = 0; i < allAttachments.length; i++) {
+      const att = allAttachments[i];
+      try {
+        if (att.kind === 'image') {
+          await sendImageMessage(creds, config, creds.ilink_user_id, state.context_token, att.filePath);
+        } else {
+          await sendFileMessage(creds, config, creds.ilink_user_id, state.context_token, att.filePath);
+        }
+        sentAttachments++;
+      } catch (err) {
+        if (err instanceof SessionExpiredError || err instanceof DeliveryError) {
+          throw err;
+        }
+        logger.warn(`Failed to send attachment ${att.filePath}: ${err.message}`);
+        await sendMessage(
+          creds,
+          config,
+          creds.ilink_user_id,
+          state.context_token,
+          `[附件发送失败（${path.basename(att.filePath)}）：${err.message}]`
+        ).catch(() => {});
+      }
+      if (i < allAttachments.length - 1) {
+        await paceDelay();
+      }
+    }
+
+    return { bubbleCount: toSend.length, sentAttachments };
+  }
+
+  function queuePendingPush(item) {
+    if (!state.pending_pushes.some((p) => p.id === item.id)) {
+      state.pending_pushes.push({
+        id: item.id,
+        text: item.text || '',
+        source: item.source || 'push',
+        attachments: Array.isArray(item.attachments) ? item.attachments : [],
+        created_at: item.created_at || Date.now(),
+      });
+      if (state.pending_pushes.length > 50) {
+        state.pending_pushes = state.pending_pushes.slice(-50);
+      }
+      saveState(state);
+    }
+  }
+
+  function recordUnacknowledgedPush(item) {
+    const summaryText =
+      item.text ||
+      (Array.isArray(item.attachments) && item.attachments.length > 0
+        ? `[已发送 ${item.attachments.length} 个附件]`
+        : '');
+    if (!summaryText) return;
+    state.unacknowledged_pushes.push({
+      id: item.id,
+      text: summaryText,
+      source: item.source || 'push',
+      sent_at: Date.now(),
+    });
+    if (state.unacknowledged_pushes.length > 5) {
+      state.unacknowledged_pushes = state.unacknowledged_pushes.slice(-5);
+    }
+    saveState(state);
+  }
+
+  function enqueueSend(fn) {
+    sendChain = sendChain.then(fn, fn);
+    return sendChain;
+  }
+
+  async function tryDeliverProactivePush(item, { isReplay = false } = {}) {
+    if (stopped) return false;
+    if (!state.context_token || awaitingFreshToken) {
+      queuePendingPush(item);
+      logger.info(`Proactive push queued (no active context_token yet): id=${item.id}`);
+      return false;
+    }
+
+    const ageMs = Date.now() - (item.created_at || Date.now());
+    const textToSend =
+      isReplay && ageMs > 5 * 60 * 1000 && item.text
+        ? `[延迟补发 · ${formatHHMM(item.created_at)}]\n${item.text}`
+        : item.text || '';
+
+    try {
+      const { bubbleCount, sentAttachments } = await deliverReply(textToSend, item.attachments || []);
+      recordUnacknowledgedPush(item);
+      logger.info(
+        `Delivered proactive push to WeChat (source=${item.source}, bubbles=${bubbleCount}, attachments=${sentAttachments}, id=${item.id})`
+      );
+      return true;
+    } catch (err) {
+      if (err instanceof SessionExpiredError) {
+        handleSessionExpiry(err);
+        return false;
+      }
+      if (err instanceof DeliveryError) {
+        awaitingFreshToken = true;
+        queuePendingPush(item);
+        logger.warn(
+          `Proactive push rejected (${err.message}); queued for replay on next user WeChat message.`
+        );
+        return false;
+      }
+      logger.error(`Proactive push delivery error: ${err.message}`);
+      return false;
+    }
+  }
+
+  async function flushPendingPushes() {
+    if (!state.context_token || awaitingFreshToken || state.pending_pushes.length === 0) return;
+    const queue = [...state.pending_pushes];
+    state.pending_pushes = [];
+    saveState(state);
+
+    for (let i = 0; i < queue.length; i++) {
+      const ok = await tryDeliverProactivePush(queue[i], { isReplay: true });
+      if (!ok && awaitingFreshToken) {
+        for (let j = i + 1; j < queue.length; j++) {
+          queuePendingPush(queue[j]);
+        }
+        break;
+      }
+      if (i < queue.length - 1) await sleep(350);
+    }
+  }
+
+  async function checkBossReachable() {
+    try {
+      const res = await fetch(config.ombBaseUrl, {
+        method: 'GET',
+        signal: AbortSignal.timeout(2000),
+      });
+      return res.status < 500;
+    } catch {
+      return false;
+    }
+  }
+
+  async function processPendingBatch() {
+    if (processing || pendingTexts.length === 0 || stopped) return;
+    processing = true;
+
+    try {
+      while (pendingTexts.length > 0 && !stopped) {
+        const batch = pendingTexts.splice(0, pendingTexts.length);
+        const rawCombined = batch.join('\n');
+        const hadUnack = state.unacknowledged_pushes.length > 0;
+        const combinedMessage = prependPushContext(rawCombined, state.unacknowledged_pushes);
+        if (hadUnack) {
+          state.unacknowledged_pushes = [];
+          saveState(state);
+        }
+
+        let typingTicket = '';
+        let typingTimer = null;
+        let slowTimer1 = null;
+        let slowTimer2 = null;
+        let approvalNotified = false;
+
+        try {
+          try {
+            const cfg = await getConfig(creds, config, creds.ilink_user_id, state.context_token);
+            typingTicket = cfg?.typing_ticket || '';
+          } catch (err) {
+            if (err instanceof SessionExpiredError) throw err;
+            logger.warn(`getconfig failed (typing indicator skipped): ${err.message}`);
+          }
+
+          if (typingTicket) {
+            await sendTyping(creds, config, creds.ilink_user_id, typingTicket, 1).catch((e) => {
+              if (e instanceof SessionExpiredError) throw e;
+              logger.warn(`sendtyping(1) failed: ${e.message}`);
+            });
+            typingTimer = setInterval(() => {
+              sendTyping(creds, config, creds.ilink_user_id, typingTicket, 1).catch((e) => {
+                logger.warn(`sendtyping keepalive failed: ${e.message}`);
+              });
+            }, 5000);
+          }
+
+          slowTimer1 = setTimeout(() => {
+            if (stopped || approvalNotified) return;
+            enqueueSend(() =>
+              sendMessage(
+                creds,
+                config,
+                creds.ilink_user_id,
+                state.context_token,
+                '还在处理中，稍等一下哦'
+              )
+            ).catch((e) => logger.warn(`Slow notice 1 failed: ${e.message}`));
+          }, config.slowNoticeFirstMs);
+
+          slowTimer2 = setTimeout(() => {
+            if (stopped) return;
+            enqueueSend(() =>
+              sendMessage(
+                creds,
+                config,
+                creds.ilink_user_id,
+                state.context_token,
+                '这个任务稍微复杂一点，还在继续处理中，请稍候'
+              )
+            ).catch((e) => logger.warn(`Slow notice 2 failed: ${e.message}`));
+          }, config.slowNoticeSecondMs);
+
+          logger.info(
+            `Forwarding message to Boss (chars=${combinedMessage.length}, thread=${state.boss_thread_id || 'new'})`
+          );
+          const result = await callBoss({
+            config,
+            message: combinedMessage,
+            threadId: state.boss_thread_id,
+            logger,
+            onNeedsApproval: async () => {
+              approvalNotified = true;
+              logger.info('Boss needs desktop approval, notifying user on WeChat');
+              await enqueueSend(() =>
+                sendMessage(
+                  creds,
+                  config,
+                  creds.ilink_user_id,
+                  state.context_token,
+                  'Boss 需要你在电脑端 OpenMausBot 点击确认授权，确认后会继续回复你。'
+                )
+              ).catch((e) => logger.warn(`Approval notify failed: ${e.message}`));
+            },
+          });
+
+          if (result.thread && result.thread !== state.boss_thread_id) {
+            state.boss_thread_id = result.thread;
+            saveState(state);
+          }
+
+          const { bubbleCount, sentAttachments } = await enqueueSend(() =>
+            deliverReply(result.reply)
+          );
+          logger.info(
+            `Delivered Boss reply to WeChat (bubbles=${bubbleCount}, attachments=${sentAttachments}, thread=${state.boss_thread_id})`
+          );
+        } catch (err) {
+          if (err instanceof SessionExpiredError) {
+            throw err;
+          }
+          logger.error(`Turn processing failed: ${err.message}`);
+          if (state.context_token) {
+            await enqueueSend(() =>
+              sendMessage(
+                creds,
+                config,
+                creds.ilink_user_id,
+                state.context_token,
+                `处理消息时遇到问题：${err.message}`
+              )
+            ).catch(() => {});
+          }
+        } finally {
+          if (slowTimer1) clearTimeout(slowTimer1);
+          if (slowTimer2) clearTimeout(slowTimer2);
+          if (typingTimer) clearInterval(typingTimer);
+          if (typingTicket) {
+            await sendTyping(creds, config, creds.ilink_user_id, typingTicket, 2).catch(() => {});
+          }
+        }
+      }
+    } finally {
+      processing = false;
+    }
+  }
+
+  function scheduleFlush() {
+    if (processing) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      processPendingBatch().catch((err) => {
+        if (err instanceof SessionExpiredError) {
+          handleSessionExpiry(err);
+        } else {
+          logger.error(`Unexpected batch error: ${err.message}`);
+        }
+      });
+    }, config.debounceMs);
+  }
+
+  // Initialize OpenMausBot watcher anchor if first run
+  if (!state.last_notif_at) {
+    state.last_notif_at = Date.now();
+    saveState(state);
+  }
+
+  // Channel B: Outbox CLI watcher
+  outboxTimer = setInterval(() => {
+    if (stopped || outboxBusy) return;
+    outboxBusy = true;
+    enqueueSend(async () => {
+      const items = drainOutboxFiles(config.outboxDir);
+      for (const item of items) {
+        await tryDeliverProactivePush(item);
+      }
+    })
+      .catch((err) => logger.warn(`Outbox poll error: ${err.message}`))
+      .finally(() => {
+        outboxBusy = false;
+      });
+  }, config.outboxPollIntervalMs);
+
+  // Channel A: OpenMausBot notification_log watcher
+  ombWatchTimer = setInterval(() => {
+    if (stopped || ombWatchBusy) return;
+    ombWatchBusy = true;
+    enqueueSend(async () => {
+      const { items, lastNotifAt } = pollOpenMausBotNotifications({
+        dbPath: config.ombMessagesDbPath,
+        bossBotId: config.ombBotId,
+        lastNotifAt: state.last_notif_at,
+        seenIds: state.seen_notif_ids,
+        logger,
+      });
+
+      let stateChanged = false;
+      if (lastNotifAt && lastNotifAt > state.last_notif_at) {
+        state.last_notif_at = lastNotifAt;
+        stateChanged = true;
+      }
+      if (items.length > 0) {
+        for (const item of items) {
+          if (!state.seen_notif_ids.includes(item.id)) {
+            state.seen_notif_ids.push(item.id);
+          }
+        }
+        if (state.seen_notif_ids.length > 200) {
+          state.seen_notif_ids = state.seen_notif_ids.slice(-200);
+        }
+        stateChanged = true;
+      }
+      if (stateChanged) {
+        saveState(state);
+      }
+
+      for (const item of items) {
+        await tryDeliverProactivePush(item);
+      }
+    })
+      .catch((err) => logger.warn(`OMB watcher error: ${err.message}`))
+      .finally(() => {
+        ombWatchBusy = false;
+      });
+  }, config.ombWatchIntervalMs);
+
+  logger.info(
+    `WeChat ↔ Boss bridge started (owner=${creds.ilink_user_id}, boss=${config.ombBotId}, daemon=${isDaemon})`
+  );
+
+  while (!stopped) {
+    try {
+      const resp = await getUpdates(creds, config, state.get_updates_buf, pollTimeoutMs);
+      backoffMs = 1000;
+
+      if (typeof resp?.longpolling_timeout_ms === 'number' && resp.longpolling_timeout_ms > 0) {
+        pollTimeoutMs = resp.longpolling_timeout_ms + 5000;
+      }
+
+      if (typeof resp?.get_updates_buf === 'string' && resp.get_updates_buf.length > 0) {
+        state.get_updates_buf = resp.get_updates_buf;
+        saveState(state);
+      }
+
+      const msgs = Array.isArray(resp?.msgs) ? resp.msgs : [];
+      for (const msg of msgs) {
+        if (msg?.from_user_id !== creds.ilink_user_id) continue;
+        if (msg?.message_type === 2) continue;
+
+        const msgId = getMessageId(msg);
+        if (msgId && state.recent_msg_ids.includes(msgId)) continue;
+        if (msgId) {
+          state.recent_msg_ids.push(msgId);
+          if (state.recent_msg_ids.length > 200) {
+            state.recent_msg_ids = state.recent_msg_ids.slice(-200);
+          }
+        }
+
+        if (typeof msg?.context_token === 'string' && msg.context_token) {
+          state.context_token = msg.context_token;
+          awaitingFreshToken = false;
+        }
+        saveState(state);
+
+        if (state.pending_pushes.length > 0) {
+          await enqueueSend(() => flushPendingPushes());
+        }
+
+        const { text, hasUnsupportedOnly, hasEmptyVoice } = await extractInboundContent(
+          msg,
+          config,
+          logger
+        );
+        if (!text) {
+          if (hasEmptyVoice && state.context_token) {
+            await enqueueSend(() =>
+              sendMessage(
+                creds,
+                config,
+                creds.ilink_user_id,
+                state.context_token,
+                '这条语音没识别出文字，麻烦重说或打字。'
+              )
+            ).catch(() => {});
+          } else if (hasUnsupportedOnly && state.context_token) {
+            await enqueueSend(() =>
+              sendMessage(
+                creds,
+                config,
+                creds.ilink_user_id,
+                state.context_token,
+                '目前支持文字、语音、图片和文件消息，暂不支持视频或其他特殊消息类型。'
+              )
+            ).catch(() => {});
+          }
+          continue;
+        }
+
+        if (text === '/help') {
+          const helpText = [
+            '可用快捷指令：',
+            '• /new 或 /reset — 开启全新对话',
+            '• /status — 查看桥接与 Boss 连接状态',
+            '• /help — 查看本帮助',
+            '',
+            '支持发送：文字、语音（自动转文字）、图片、各类文件；Boss 也能主动推送消息、图片和文件给你。',
+          ].join('\n');
+          await enqueueSend(() =>
+            sendMessage(creds, config, creds.ilink_user_id, state.context_token, helpText)
+          ).catch(() => {});
+          continue;
+        }
+
+        if (text === '/status') {
+          const bossOk = await checkBossReachable();
+          const statusText = [
+            '微信 ↔ Boss 桥接状态：运行中',
+            `• 运行时长：${formatUptime(Date.now() - startedAt)}`,
+            `• Boss 服务 (127.0.0.1:8800)：${bossOk ? '在线正常' : '不可达，请检查 OpenMausBot'}`,
+            `• 当前对话上下文：${state.boss_thread_id ? '已连接（可发 /new 重置）' : '新会话'}`,
+            `• 待补发推送：${state.pending_pushes.length} 条`,
+          ].join('\n');
+          await enqueueSend(() =>
+            sendMessage(creds, config, creds.ilink_user_id, state.context_token, statusText)
+          ).catch(() => {});
+          continue;
+        }
+
+        if (text === '/new' || text === '/reset') {
+          pendingTexts = [];
+          if (debounceTimer) {
+            clearTimeout(debounceTimer);
+            debounceTimer = null;
+          }
+          state.boss_thread_id = '';
+          state.unacknowledged_pushes = [];
+          saveState(state);
+          await enqueueSend(() =>
+            sendMessage(
+              creds,
+              config,
+              creds.ilink_user_id,
+              state.context_token,
+              '已开启新对话，接下来的消息会作为新上下文发送给 Boss。'
+            )
+          ).catch((e) => logger.warn(`Send /new ack failed: ${e.message}`));
+          continue;
+        }
+
+        pendingTexts.push(text);
+        scheduleFlush();
+      }
+    } catch (err) {
+      if (err instanceof SessionExpiredError) {
+        handleSessionExpiry(err);
+        break;
+      }
+      if (stopped) break;
+      logger.warn(`getupdates error: ${err.message}; retrying in ${backoffMs}ms`);
+      await sleep(backoffMs);
+      backoffMs = Math.min(30000, backoffMs * 2);
+    }
+  }
+}
