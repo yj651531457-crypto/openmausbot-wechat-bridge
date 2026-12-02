@@ -85,6 +85,7 @@ export function loadConfig() {
     ombBotApiKey,
     ombWaitSeconds: Math.min(300, intEnv('OMB_WAIT_SECONDS', 50)),
     ombPollIntervalMs: Math.max(500, intEnv('OMB_POLL_INTERVAL_MS', 2000)),
+    ombStreamPollMs: Math.max(400, intEnv('OMB_STREAM_POLL_MS', 1000)),
     ombMaxWaitMs: Math.max(10000, intEnv('OMB_MAX_WAIT_MS', 600000)),
     ombMessagesDbPath:
       (process.env.OMB_MESSAGES_DB_PATH || '').trim() ||

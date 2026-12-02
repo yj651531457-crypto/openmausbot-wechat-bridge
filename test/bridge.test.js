@@ -19,9 +19,11 @@ import {
   parseAesKey,
   SessionExpiredError,
 } from '../src/ilink.js';
+import { DatabaseSync } from 'node:sqlite';
 import {
   formatNotificationForWeChat,
   isMatchingSyncDelivery,
+  readTurnBotMessages,
   shouldForwardNotification,
 } from '../src/omb-watcher.js';
 import {
@@ -447,7 +449,7 @@ test('omb-watcher forwards async done/question on WeChat threads and deduplicate
   );
   assert.equal(
     isMatchingSyncDelivery(
-      { kind: 'done', thread_id: 'wx-thread-1', at: 220000, body: '点名完了，小海：活着的 5 个' },
+      { kind: 'done', thread_id: 'wx-thread-1', at: 220000, body: '点名完了，朋友：活着的 5 个' },
       '',
       syncDeliveries
     ),
@@ -459,4 +461,60 @@ test('omb-watcher forwards async done/question on WeChat threads and deduplicate
   const parsed = extractReplyAttachments(docQuote);
   assert.deepEqual(parsed.attachments, []);
   assert.equal(parsed.textWithoutTags, docQuote);
+});
+
+test('readTurnBotMessages streams intermediate bot segments in order without duplicates', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-stream-'));
+  const dbPath = path.join(tmpDir, 'messages.db');
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TABLE messages (
+      thread_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      at INTEGER NOT NULL,
+      role TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      text TEXT,
+      json TEXT NOT NULL,
+      PRIMARY KEY (thread_id, id)
+    )`);
+    const ins = db.prepare(
+      'INSERT INTO messages (thread_id, id, at, role, kind, text, json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    );
+    // Earlier turn
+    ins.run('t1', 'u0', 1000, 'user', 'text', 'old', '{}');
+    ins.run('t1', 'b0', 1100, 'bot', 'text', 'old reply', '{}');
+    // Current turn
+    ins.run('t1', 'u1', 2000, 'user', 'text', '查一下', '{}');
+    ins.run('t1', 'b1', 2100, 'bot', 'text', '我去查一下', '{}');
+    ins.run('t1', 'a1', 2200, 'bot', 'activity', null, '{}');
+    db.close();
+
+    const seen = new Set();
+    const r1 = readTurnBotMessages({ dbPath, threadId: 't1', seenMsgIds: seen });
+    assert.equal(r1.anchorAt, 2000);
+    assert.equal(r1.newMessages.length, 1);
+    assert.equal(r1.newMessages[0].text, '我去查一下');
+    seen.add(r1.newMessages[0].id);
+
+    // Boss finishes tools and writes final segment
+    const db2 = new DatabaseSync(dbPath);
+    db2
+      .prepare(
+        'INSERT INTO messages (thread_id, id, at, role, kind, text, json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run('t1', 'b2', 3500, 'bot', 'text', '查完了，一切正常', '{}');
+    db2.close();
+
+    const r2 = readTurnBotMessages({
+      dbPath,
+      threadId: 't1',
+      afterUserAt: r1.anchorAt,
+      seenMsgIds: seen,
+    });
+    assert.equal(r2.newMessages.length, 1);
+    assert.equal(r2.newMessages[0].text, '查完了，一切正常');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

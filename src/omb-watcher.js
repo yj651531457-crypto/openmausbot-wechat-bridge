@@ -172,3 +172,60 @@ export function pollOpenMausBotNotifications({
     }
   }
 }
+
+/**
+ * Read newly inserted bot text segments for an active thread from OpenMausBot's
+ * messages.db (read-only), enabling real-time intermediate message streaming.
+ */
+export function readTurnBotMessages({
+  dbPath,
+  threadId,
+  afterUserAt = 0,
+  seenMsgIds = new Set(),
+  logger,
+}) {
+  if (!dbPath || !threadId || !fs.existsSync(dbPath)) {
+    return { anchorAt: afterUserAt, newMessages: [] };
+  }
+
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    let anchorAt = afterUserAt;
+    if (!anchorAt || anchorAt <= 0) {
+      const userRow = db
+        .prepare(
+          `SELECT at FROM messages
+           WHERE thread_id = ? AND role = 'user' AND kind = 'text'
+           ORDER BY at DESC
+           LIMIT 1`
+        )
+        .get(threadId);
+      if (!userRow || typeof userRow.at !== 'number') {
+        return { anchorAt: 0, newMessages: [] };
+      }
+      anchorAt = userRow.at;
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT id, at, text FROM messages
+         WHERE thread_id = ? AND role = 'bot' AND kind = 'text'
+           AND at >= ? AND text IS NOT NULL AND trim(text) != ''
+         ORDER BY at ASC`
+      )
+      .all(threadId, anchorAt);
+
+    const newMessages = rows.filter((r) => r && r.id && !seenMsgIds.has(r.id));
+    return { anchorAt, newMessages };
+  } catch (err) {
+    logger?.warn?.(`Turn stream DB poll skipped: ${err.message}`);
+    return { anchorAt: afterUserAt, newMessages: [] };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}

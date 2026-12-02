@@ -426,11 +426,18 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           logger.info(
             `Forwarding message to Boss (chars=${combinedMessage.length}, thread=${state.boss_thread_id || 'new'})`
           );
+          let totalBubbles = 0;
+          let totalAttachments = 0;
           const result = await callBoss({
             config,
             message: combinedMessage,
             threadId: state.boss_thread_id,
             logger,
+            onStreamMessage: async (segmentText) => {
+              const r = await enqueueSend(() => deliverReply(segmentText));
+              totalBubbles += r.bubbleCount;
+              totalAttachments += r.sentAttachments;
+            },
             onNeedsApproval: async () => {
               approvalNotified = true;
               logger.info('Boss needs desktop approval, notifying user on WeChat');
@@ -457,20 +464,28 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             saveState(state);
           }
 
+          const lastStreamed =
+            Array.isArray(result.streamedTexts) && result.streamedTexts.length > 0
+              ? result.streamedTexts[result.streamedTexts.length - 1]
+              : result.reply;
           recentSyncDeliveries.push({
             threadId: result.thread || state.boss_thread_id,
             deliveredAt: Date.now(),
-            snippet: cleanMarkdownForWeChat(result.reply).replace(/\s+/g, '').slice(0, 60),
+            snippet: cleanMarkdownForWeChat(lastStreamed || result.reply)
+              .replace(/\s+/g, '')
+              .slice(0, 60),
           });
           if (recentSyncDeliveries.length > 10) {
             recentSyncDeliveries = recentSyncDeliveries.slice(-10);
           }
 
-          const { bubbleCount, sentAttachments } = await enqueueSend(() =>
-            deliverReply(result.reply)
-          );
+          if (!result.streamedCount) {
+            const r = await enqueueSend(() => deliverReply(result.reply));
+            totalBubbles += r.bubbleCount;
+            totalAttachments += r.sentAttachments;
+          }
           logger.info(
-            `Delivered Boss reply to WeChat (bubbles=${bubbleCount}, attachments=${sentAttachments}, thread=${state.boss_thread_id})`
+            `Delivered Boss reply to WeChat (streamed=${result.streamedCount || 0}, bubbles=${totalBubbles}, attachments=${totalAttachments}, thread=${state.boss_thread_id})`
           );
         } catch (err) {
           if (err instanceof SessionExpiredError) {
