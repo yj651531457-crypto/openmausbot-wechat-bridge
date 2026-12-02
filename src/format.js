@@ -262,6 +262,8 @@ export function splitIntoWeChatBubbles(rawText, maxLen = 2000) {
   return bubbles;
 }
 
+const DOC_PLACEHOLDER_RE = /^(?:路径|绝对路径|文件路径|图片路径|path|<path>|<file>|<image>)$/i;
+
 /**
  * Extract [发送图片: <path>] and [发送文件: <path>] tags from Boss replies.
  */
@@ -271,7 +273,7 @@ export function extractReplyAttachments(rawText) {
   }
   const attachments = [];
   const textWithoutTags = rawText
-    .replace(/\[\s*(发送图片|发送文件)\s*[:：]\s*([^\]]+?)\s*\]/g, (_, label, rawPath) => {
+    .replace(/\[\s*(发送图片|发送文件)\s*[:：]\s*([^\]]+?)\s*\]/g, (full, label, rawPath) => {
       let cleaned = rawPath.trim();
       if (
         (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
@@ -279,12 +281,13 @@ export function extractReplyAttachments(rawText) {
       ) {
         cleaned = cleaned.slice(1, -1).trim();
       }
-      if (cleaned) {
-        attachments.push({
-          kind: label === '发送图片' ? 'image' : 'file',
-          filePath: cleaned,
-        });
+      if (!cleaned || DOC_PLACEHOLDER_RE.test(cleaned)) {
+        return full;
       }
+      attachments.push({
+        kind: label === '发送图片' ? 'image' : 'file',
+        filePath: cleaned,
+      });
       return '';
     })
     .replace(/\n{3,}/g, '\n\n')

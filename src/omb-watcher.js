@@ -4,10 +4,25 @@ import { DatabaseSync } from 'node:sqlite';
 const BOSS_FORWARD_KINDS = new Set(['mention', 'brief', 'incident', 'notice', 'routine-failed']);
 const OTHER_BOT_FORWARD_KINDS = new Set(['incident', 'routine-failed']);
 
-export function shouldForwardNotification(row, bossBotId) {
-  if (!row || row.kind === 'done') return false;
+function toSet(wechatThreadIds) {
+  if (wechatThreadIds instanceof Set) return wechatThreadIds;
+  if (Array.isArray(wechatThreadIds)) return new Set(wechatThreadIds.filter(Boolean));
+  return new Set();
+}
+
+export function shouldForwardNotification(row, bossBotId, wechatThreadIds = new Set()) {
+  if (!row) return false;
+  const threadSet = toSet(wechatThreadIds);
   if (row.bot_id === bossBotId) {
-    return BOSS_FORWARD_KINDS.has(row.kind);
+    if (BOSS_FORWARD_KINDS.has(row.kind)) return true;
+    if (
+      (row.kind === 'done' || row.kind === 'question') &&
+      row.thread_id &&
+      threadSet.has(row.thread_id)
+    ) {
+      return true;
+    }
+    return false;
   }
   return OTHER_BOT_FORWARD_KINDS.has(row.kind);
 }
@@ -30,14 +45,38 @@ export function formatNotificationForWeChat(row, fullText, bossBotId) {
   return text;
 }
 
+export function isMatchingSyncDelivery(row, fullText, recentSyncDeliveries = []) {
+  if (!row || row.kind !== 'done' || !Array.isArray(recentSyncDeliveries)) return false;
+  const normalizedNotif = (fullText || row.body || '').replace(/\s+/g, '').slice(0, 60);
+  for (const d of recentSyncDeliveries) {
+    if (!d || d.threadId !== row.thread_id) continue;
+    if (typeof row.at === 'number' && Math.abs(row.at - d.deliveredAt) <= 15000) {
+      return true;
+    }
+    if (
+      normalizedNotif &&
+      d.snippet &&
+      (d.snippet.startsWith(normalizedNotif.slice(0, 20)) ||
+        normalizedNotif.startsWith(d.snippet.slice(0, 20)))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Poll OpenMausBot's local messages.db (read-only) for new proactive notifications.
+ * Poll OpenMausBot's local messages.db (read-only) for new proactive notifications
+ * and asynchronous follow-up replies on WeChat threads.
  */
 export function pollOpenMausBotNotifications({
   dbPath,
   bossBotId,
   lastNotifAt,
   seenIds = [],
+  wechatThreadIds = new Set(),
+  isSyncTurnActive = false,
+  recentSyncDeliveries = [],
   logger,
 }) {
   if (!dbPath || !fs.existsSync(dbPath)) {
@@ -49,6 +88,7 @@ export function pollOpenMausBotNotifications({
     return { items: [], lastNotifAt: Date.now() };
   }
 
+  const threadSet = toSet(wechatThreadIds);
   let db;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
@@ -69,6 +109,7 @@ export function pollOpenMausBotNotifications({
     const seenSet = new Set(seenIds);
     const items = [];
     let maxAt = lastNotifAt;
+    let holdCursor = false;
 
     const msgStmt = db.prepare(
       `SELECT text FROM messages
@@ -78,18 +119,33 @@ export function pollOpenMausBotNotifications({
     );
 
     for (const row of rows) {
-      if (typeof row.at === 'number' && row.at > maxAt) {
+      if (isSyncTurnActive && row.kind === 'done' && threadSet.has(row.thread_id)) {
+        // Hold cursor before this row so we don't miss it or race with in-flight sync reply
+        holdCursor = true;
+        continue;
+      }
+
+      if (!holdCursor && typeof row.at === 'number' && row.at > maxAt) {
         maxAt = row.at;
       }
+
       if (!row.id || seenSet.has(row.id)) continue;
-      if (!shouldForwardNotification(row, bossBotId)) continue;
+      if (!shouldForwardNotification(row, bossBotId, threadSet)) continue;
 
       let fullText = '';
       if (row.thread_id && typeof row.at === 'number') {
-        const msgRow = msgStmt.get(row.thread_id, row.at - 3000, row.at + 3000, row.at);
+        const msgRow = msgStmt.get(row.thread_id, row.at - 5000, row.at + 5000, row.at);
         if (msgRow && typeof msgRow.text === 'string') {
           fullText = msgRow.text;
         }
+      }
+
+      if (/^(?:\[SILENT\]|<SILENT>|HEARTBEAT_OK\b)/i.test((fullText || row.body || '').trim())) {
+        continue;
+      }
+
+      if (isMatchingSyncDelivery(row, fullText, recentSyncDeliveries)) {
+        continue;
       }
 
       const text = formatNotificationForWeChat(row, fullText, bossBotId);
@@ -97,6 +153,7 @@ export function pollOpenMausBotNotifications({
         items.push({
           id: row.id,
           at: row.at,
+          threadId: row.thread_id || '',
           text,
           source: `omb:${row.kind}`,
         });

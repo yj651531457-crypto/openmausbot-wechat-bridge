@@ -21,6 +21,7 @@ import {
 } from '../src/ilink.js';
 import {
   formatNotificationForWeChat,
+  isMatchingSyncDelivery,
   shouldForwardNotification,
 } from '../src/omb-watcher.js';
 import {
@@ -412,4 +413,50 @@ test('parseProactiveReply, collectContextFeeds, and hasActiveProactiveTasks work
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
+});
+
+test('omb-watcher forwards async done/question on WeChat threads and deduplicates sync replies', () => {
+  const bossId = 'boss-1';
+  const wxThreads = new Set(['wx-thread-1']);
+
+  // Desktop thread done stays blocked; WeChat thread done & question are forwarded
+  assert.equal(
+    shouldForwardNotification({ kind: 'done', bot_id: bossId, thread_id: 'desktop-1' }, bossId, wxThreads),
+    false
+  );
+  assert.equal(
+    shouldForwardNotification({ kind: 'done', bot_id: bossId, thread_id: 'wx-thread-1' }, bossId, wxThreads),
+    true
+  );
+  assert.equal(
+    shouldForwardNotification({ kind: 'question', bot_id: bossId, thread_id: 'wx-thread-1' }, bossId, wxThreads),
+    true
+  );
+
+  // Sync delivery dedup: matching time/snippet is skipped, later async follow-up is NOT skipped
+  const syncDeliveries = [
+    { threadId: 'wx-thread-1', deliveredAt: 100000, snippet: '已派给检查死活去点名了，回来报你' },
+  ];
+  assert.equal(
+    isMatchingSyncDelivery(
+      { kind: 'done', thread_id: 'wx-thread-1', at: 100500, body: '已派给检查死活去点名了' },
+      '',
+      syncDeliveries
+    ),
+    true
+  );
+  assert.equal(
+    isMatchingSyncDelivery(
+      { kind: 'done', thread_id: 'wx-thread-1', at: 220000, body: '点名完了，小海：活着的 5 个' },
+      '',
+      syncDeliveries
+    ),
+    false
+  );
+
+  // Placeholder tags in documentation quotes are ignored
+  const docQuote = '用法示例：[发送图片: 路径] 和 [发送文件: <path>]';
+  const parsed = extractReplyAttachments(docQuote);
+  assert.deepEqual(parsed.attachments, []);
+  assert.equal(parsed.textWithoutTags, docQuote);
 });

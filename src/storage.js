@@ -123,6 +123,7 @@ export function loadState() {
     get_updates_buf: '',
     context_token: '',
     boss_thread_id: '',
+    wechat_thread_ids: [],
     recent_msg_ids: [],
     last_notif_at: 0,
     seen_notif_ids: [],
@@ -137,6 +138,9 @@ export function loadState() {
       get_updates_buf: typeof parsed.get_updates_buf === 'string' ? parsed.get_updates_buf : '',
       context_token: typeof parsed.context_token === 'string' ? parsed.context_token : '',
       boss_thread_id: typeof parsed.boss_thread_id === 'string' ? parsed.boss_thread_id : '',
+      wechat_thread_ids: Array.isArray(parsed.wechat_thread_ids)
+        ? parsed.wechat_thread_ids.filter((x) => typeof x === 'string' && x).slice(-5)
+        : [],
       recent_msg_ids: Array.isArray(parsed.recent_msg_ids)
         ? parsed.recent_msg_ids.slice(-MAX_RECENT_MSG_IDS)
         : [],
@@ -162,6 +166,9 @@ export function saveState(state) {
     get_updates_buf: state.get_updates_buf || '',
     context_token: state.context_token || '',
     boss_thread_id: state.boss_thread_id || '',
+    wechat_thread_ids: Array.isArray(state.wechat_thread_ids)
+      ? state.wechat_thread_ids.filter((x) => typeof x === 'string' && x).slice(-5)
+      : [],
     recent_msg_ids: Array.isArray(state.recent_msg_ids)
       ? state.recent_msg_ids.slice(-MAX_RECENT_MSG_IDS)
       : [],

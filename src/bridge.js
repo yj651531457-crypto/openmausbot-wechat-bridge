@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { callBoss } from './boss.js';
-import { extractReplyAttachments, splitIntoWeChatBubbles } from './format.js';
+import { cleanMarkdownForWeChat, extractReplyAttachments, splitIntoWeChatBubbles } from './format.js';
 import {
   DeliveryError,
   downloadAndDecryptFile,
@@ -136,6 +136,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
 
   // Serialize proactive & reply WeChat sends
   let sendChain = Promise.resolve();
+  let recentSyncDeliveries = [];
   let outboxTimer = null;
   let ombWatchTimer = null;
   let proactiveTimer = null;
@@ -251,6 +252,13 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
   }
 
   function recordUnacknowledgedPush(item) {
+    if (
+      item.source === 'omb:done' &&
+      item.threadId &&
+      item.threadId === state.boss_thread_id
+    ) {
+      return;
+    }
     const summaryText =
       item.text ||
       (Array.isArray(item.attachments) && item.attachments.length > 0
@@ -385,31 +393,35 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             }, 5000);
           }
 
-          slowTimer1 = setTimeout(() => {
-            if (stopped || approvalNotified) return;
-            enqueueSend(() =>
-              sendMessage(
-                creds,
-                config,
-                creds.ilink_user_id,
-                state.context_token,
-                '还在处理中，稍等一下哦'
-              )
-            ).catch((e) => logger.warn(`Slow notice 1 failed: ${e.message}`));
-          }, config.slowNoticeFirstMs);
+          if (config.slowNoticeFirstMs > 0) {
+            slowTimer1 = setTimeout(() => {
+              if (stopped || approvalNotified) return;
+              enqueueSend(() =>
+                sendMessage(
+                  creds,
+                  config,
+                  creds.ilink_user_id,
+                  state.context_token,
+                  '还在处理中，稍等一下哦'
+                )
+              ).catch((e) => logger.warn(`Slow notice 1 failed: ${e.message}`));
+            }, config.slowNoticeFirstMs);
+          }
 
-          slowTimer2 = setTimeout(() => {
-            if (stopped) return;
-            enqueueSend(() =>
-              sendMessage(
-                creds,
-                config,
-                creds.ilink_user_id,
-                state.context_token,
-                '这个任务稍微复杂一点，还在继续处理中，请稍候'
-              )
-            ).catch((e) => logger.warn(`Slow notice 2 failed: ${e.message}`));
-          }, config.slowNoticeSecondMs);
+          if (config.slowNoticeSecondMs > 0) {
+            slowTimer2 = setTimeout(() => {
+              if (stopped) return;
+              enqueueSend(() =>
+                sendMessage(
+                  creds,
+                  config,
+                  creds.ilink_user_id,
+                  state.context_token,
+                  '这个任务稍微复杂一点，还在继续处理中，请稍候'
+                )
+              ).catch((e) => logger.warn(`Slow notice 2 failed: ${e.message}`));
+            }, config.slowNoticeSecondMs);
+          }
 
           logger.info(
             `Forwarding message to Boss (chars=${combinedMessage.length}, thread=${state.boss_thread_id || 'new'})`
@@ -436,7 +448,22 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
 
           if (result.thread && result.thread !== state.boss_thread_id) {
             state.boss_thread_id = result.thread;
+            if (!state.wechat_thread_ids.includes(result.thread)) {
+              state.wechat_thread_ids.push(result.thread);
+              if (state.wechat_thread_ids.length > 5) {
+                state.wechat_thread_ids = state.wechat_thread_ids.slice(-5);
+              }
+            }
             saveState(state);
+          }
+
+          recentSyncDeliveries.push({
+            threadId: result.thread || state.boss_thread_id,
+            deliveredAt: Date.now(),
+            snippet: cleanMarkdownForWeChat(result.reply).replace(/\s+/g, '').slice(0, 60),
+          });
+          if (recentSyncDeliveries.length > 10) {
+            recentSyncDeliveries = recentSyncDeliveries.slice(-10);
           }
 
           const { bubbleCount, sentAttachments } = await enqueueSend(() =>
@@ -655,11 +682,17 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
     if (stopped || ombWatchBusy) return;
     ombWatchBusy = true;
     enqueueSend(async () => {
+      const wechatThreads = new Set(
+        [state.boss_thread_id, ...(state.wechat_thread_ids || [])].filter(Boolean)
+      );
       const { items, lastNotifAt } = pollOpenMausBotNotifications({
         dbPath: config.ombMessagesDbPath,
         bossBotId: config.ombBotId,
         lastNotifAt: state.last_notif_at,
         seenIds: state.seen_notif_ids,
+        wechatThreadIds: wechatThreads,
+        isSyncTurnActive: processing,
+        recentSyncDeliveries,
         logger,
       });
 
