@@ -119,43 +119,34 @@ test('checkIlinkSessionExpiry throws SessionExpiredError on ret=-14 or errcode=-
   assert.doesNotThrow(() => checkIlinkSessionExpiry({ ret: 0, msgs: [] }));
 });
 
-test('splitIntoWeChatBubbles splits user Boss example into 3 natural bubbles', () => {
+test('splitIntoWeChatBubbles keeps multi-paragraph reply in 1 bubble under maxLen', () => {
   const sample =
     '有的，桌面上有个「风格测试」文件夹，里面装的是……让我看看。\n\n' +
     '有的，「风格测试」文件夹就在桌面上，里面 36 张图，大部分是今天（12-02）下午 4 点前后放进去的截图，另外有几张是更早的素材图。要打开看某几张吗？';
   const bubbles = splitIntoWeChatBubbles(sample, 2000);
-  assert.deepEqual(bubbles, [
-    '有的，桌面上有个「风格测试」文件夹，里面装的是……让我看看。',
-    '有的，「风格测试」文件夹就在桌面上，里面 36 张图，大部分是今天（12-02）下午 4 点前后放进去的截图，另外有几张是更早的素材图。',
-    '要打开看某几张吗？',
-  ]);
+  assert.deepEqual(bubbles, [sample]);
 });
 
-test('splitIntoWeChatBubbles keeps lead-in and bullet list intact in one bubble', () => {
+test('splitIntoWeChatBubbles keeps lead-in, bullet list, and trailing question in 1 bubble', () => {
   const sample = '已处理完成，结果如下：\n\n- 第一项\n- 第二项\n- 第三项\n\n还需要别的操作吗？';
   const bubbles = splitIntoWeChatBubbles(sample, 2000);
   assert.deepEqual(bubbles, [
-    '已处理完成，结果如下：\n• 第一项\n• 第二项\n• 第三项',
-    '还需要别的操作吗？',
+    '已处理完成，结果如下：\n\n• 第一项\n• 第二项\n• 第三项\n\n还需要别的操作吗？',
   ]);
 });
 
-test('splitIntoWeChatBubbles keeps fenced code block with blank lines intact', () => {
+test('splitIntoWeChatBubbles keeps fenced code block with blank lines and prose in 1 bubble', () => {
   const sample = '代码如下：\n\n```js\nconst a = 1;\n\nconst b = 2;\n```\n\n你可以直接复制使用。';
   const bubbles = splitIntoWeChatBubbles(sample, 2000);
   assert.deepEqual(bubbles, [
-    '代码如下：\nconst a = 1;\n\nconst b = 2;',
-    '你可以直接复制使用。',
+    '代码如下：\n\nconst a = 1;\n\nconst b = 2;\n\n你可以直接复制使用。',
   ]);
 });
 
-test('splitIntoWeChatBubbles splits trailing transition but ignores quoted questions', () => {
+test('splitIntoWeChatBubbles does not split trailing transition or quoted questions', () => {
   const withTransition =
     '今天下午 4 点前的截图都已经整理好放到桌面文件夹里了。不过有两张图稍微有点模糊。';
-  assert.deepEqual(splitIntoWeChatBubbles(withTransition, 2000), [
-    '今天下午 4 点前的截图都已经整理好放到桌面文件夹里了。',
-    '不过有两张图稍微有点模糊。',
-  ]);
+  assert.deepEqual(splitIntoWeChatBubbles(withTransition, 2000), [withTransition]);
 
   const withQuotedQ = '我刚刚问了朋友「要打开看某几张吗？」然后等他回复。';
   assert.deepEqual(splitIntoWeChatBubbles(withQuotedQ, 2000), [withQuotedQ]);
@@ -167,6 +158,18 @@ test('splitIntoWeChatBubbles still chunks blocks over 2000 chars', () => {
   assert.ok(bubbles.length >= 2);
   for (const b of bubbles) {
     assert.ok(b.length <= 2000);
+  }
+});
+
+test('splitIntoWeChatBubbles splits multi-paragraph message over 1900 chars at paragraph boundary', () => {
+  const p1 = '第一段内容。'.repeat(200);
+  const p2 = '第二段内容。'.repeat(200);
+  const bubbles = splitIntoWeChatBubbles(`${p1}\n\n${p2}`, 1900);
+  assert.equal(bubbles.length, 2);
+  assert.equal(bubbles[0], p1);
+  assert.equal(bubbles[1], p2);
+  for (const b of bubbles) {
+    assert.ok(b.length <= 1900);
   }
 });
 
@@ -552,7 +555,7 @@ test('replaceWeChatShortcodes converts WeChat bracket codes to Unicode emojis wh
 
   const msg = '放心吧[旺柴]\n\n```js\nconst tag = "[旺柴]";\n```\n\n搞定[OK]';
   const bubbles = splitIntoWeChatBubbles(msg, 2000);
-  assert.deepEqual(bubbles, ['放心吧🐶', 'const tag = "[旺柴]";', '搞定👌']);
+  assert.deepEqual(bubbles, ['放心吧🐶\n\nconst tag = "[旺柴]";\n\n搞定👌']);
 });
 
 test('readTurnBotMessages respects minUserAt and ignores prior-turn replies', () => {

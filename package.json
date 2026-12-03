@@ -1,6 +1,6 @@
 {
   "name": "wechat-boss-bridge",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Lightweight local bridge connecting personal WeChat ClawBot (iLink Bot API) to OpenMausBot Boss Bot",
   "type": "module",
   "main": "src/index.js",
