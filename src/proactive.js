@@ -73,7 +73,7 @@ export function hasActiveProactiveTasks(workspaceDir) {
   }
 }
 
-export function collectContextFeeds(workspaceDir, maxChars = 3000) {
+export function collectContextFeeds(workspaceDir, maxChars = 6000, maxPerFileChars = 2500) {
   if (!workspaceDir) return '';
   const feedsDir = path.join(workspaceDir, 'context-feeds');
   if (!fs.existsSync(feedsDir)) return '';
@@ -100,7 +100,8 @@ export function collectContextFeeds(workspaceDir, maxChars = 3000) {
     for (const item of entries) {
       const raw = fs.readFileSync(item.full, 'utf8').trim();
       if (!raw) continue;
-      const snippet = raw.length > 800 ? `...\n${raw.slice(-800)}` : raw;
+      const snippet =
+        raw.length > maxPerFileChars ? `${raw.slice(0, maxPerFileChars)}\n...` : raw;
       const block = `### ${item.name}\n${snippet}`;
       if (total + block.length > maxChars) break;
       blocks.push(block);

@@ -414,6 +414,13 @@ test('parseProactiveReply, collectContextFeeds, and hasActiveProactiveTasks work
     const feeds = collectContextFeeds(tmpWs);
     assert.ok(feeds.includes('今天群里讨论了新项目'));
     assert.ok(!feeds.includes('ignore me'));
+
+    const longContent = `HEAD_MARKER_${'A'.repeat(2600)}_TAIL_MARKER`;
+    fs.writeFileSync(path.join(tmpWs, 'context-feeds', 'fanear.md'), longContent);
+    const feedsLong = collectContextFeeds(tmpWs);
+    assert.ok(feedsLong.includes('HEAD_MARKER_'));
+    assert.ok(!feedsLong.includes('TAIL_MARKER'));
+    assert.ok(feedsLong.length <= 6000);
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
