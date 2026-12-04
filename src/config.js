@@ -62,6 +62,7 @@ export function loadConfig() {
   loadDotEnv();
   const ombBaseUrl = assertLoopbackUrl(process.env.OMB_BASE_URL || 'http://127.0.0.1:8800');
   const ombBotId = (process.env.OMB_BOT_ID || '').trim();
+  const ombBotName = (process.env.OMB_BOT_NAME || 'WeChatBot').trim() || 'WeChatBot';
   const ombBotApiKey = (process.env.OMB_BOT_API_KEY || '').trim();
   const ombExtraForwardBotIds = Array.from(
     new Set(
@@ -90,6 +91,7 @@ export function loadConfig() {
     outboxDir: OUTBOX_DIR,
     ombBaseUrl,
     ombBotId,
+    ombBotName,
     ombBotApiKey,
     ombExtraForwardBotIds,
     ombWaitSeconds: Math.min(300, intEnv('OMB_WAIT_SECONDS', 50)),

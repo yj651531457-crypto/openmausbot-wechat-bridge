@@ -252,7 +252,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           ? packed
           : allAttachments.length > 0
             ? []
-            : ['（Boss 已处理，但未返回文本内容）'];
+            : ['（' + config.ombBotName + ' 已处理，但未返回文本内容）'];
     }
 
     for (let i = 0; i < toSend.length; i++) {
@@ -573,7 +573,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
               logger.info('Boss needs desktop approval, notifying user on WeChat');
               await enqueueSend(() =>
                 sendTrackedText(
-                  'Boss 需要你在电脑端 OpenMausBot 点击确认授权，确认后会继续回复你。'
+                  config.ombBotName + ' 需要你在电脑端 OpenMausBot 点击确认授权，确认后会继续回复你。'
                 )
               ).catch((e) => logger.warn(`Approval notify failed: ${e.message}`));
             },
@@ -1012,14 +1012,14 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           const helpText = [
             '可用快捷指令：',
             '• /new 或 /reset — 开启全新对话',
-            '• /status — 查看桥接与 Boss 连接状态',
+            `• /status — 查看桥接与 ${config.ombBotName} 连接状态`,
             '• /proactive — 查看主动模式状态',
             '• /proactive on / off — 开启或暂停主动找你/巡检',
-            '• /proactive now — 立刻唤醒 Boss 巡检一次',
+            `• /proactive now — 立刻唤醒 ${config.ombBotName} 巡检一次`,
             '• /clear — 清空待补发推送队列',
             '• /help — 查看本帮助',
             '',
-            '支持发送：文字、语音（自动转文字）、图片、各类文件；Boss 也能主动推送消息、图片和文件给你。',
+            `支持发送：文字、语音（自动转文字）、图片、各类文件；${config.ombBotName} 也能主动推送消息、图片和文件给你。`,
           ].join('\n');
           await enqueueSend(() => sendTrackedText(helpText)).catch(() => {});
           continue;
@@ -1031,7 +1031,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             ? getZonedParts(p.next_checkin_at, config.proactiveTimezone).label
             : '待安排';
           const statusMsg = [
-            `Boss 主动模式：${config.proactiveEnabled && p.enabled ? '已开启' : '已暂停'}`,
+            `${config.ombBotName} 主动模式：${config.proactiveEnabled && p.enabled ? '已开启' : '已暂停'}`,
             `• 安静时段：${config.proactiveQuietStart}–${config.proactiveQuietEnd}`,
             `• 晨间简报：每天 ${config.proactiveBriefTime} 左右（今日${p.last_brief_day === getZonedParts(Date.now(), config.proactiveTimezone).day ? '已发' : '待发'}）`,
             `• 巡检频率：每 ${config.proactiveMinIntervalMin}–${config.proactiveMaxIntervalMin} 分钟随机一次`,
@@ -1054,7 +1054,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             config.proactiveMaxIntervalMin
           );
           saveState(state);
-          await enqueueSend(() => sendTrackedText('已开启 Boss 主动模式。')).catch(() => {});
+          await enqueueSend(() => sendTrackedText(`已开启 ${config.ombBotName} 主动模式。`)).catch(() => {});
           continue;
         }
 
@@ -1062,14 +1062,14 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           state.proactive.enabled = false;
           saveState(state);
           await enqueueSend(() =>
-            sendTrackedText('已暂停 Boss 主动巡检与主动搭话（你随时发消息我仍会正常回复）。')
+            sendTrackedText(`已暂停 ${config.ombBotName} 主动巡检与主动搭话（你随时发消息我仍会正常回复）。`)
           ).catch(() => {});
           continue;
         }
 
         if (text === '/proactive now') {
           await enqueueSend(() =>
-            sendTrackedText('正在唤醒 Boss 做一次主动巡检，稍等片刻…')
+            sendTrackedText(`正在唤醒 ${config.ombBotName} 做一次主动巡检，稍等片刻…`)
           ).catch(() => {});
           runProactiveTick({ force: true }).catch((err) => {
             logger.warn(`Manual proactive tick error: ${err.message}`);
@@ -1083,9 +1083,9 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
             ? getZonedParts(state.last_keepalive_at, config.proactiveTimezone).label
             : '待运行';
           const statusText = [
-            '微信 ↔ Boss 桥接状态：运行中',
+            `微信 ↔ ${config.ombBotName} 桥接状态：运行中`,
             `• 运行时长：${formatUptime(Date.now() - startedAt)}`,
-            `• Boss 服务 (127.0.0.1:8800)：${bossOk ? '在线正常' : '不可达，请检查 OpenMausBot'}`,
+            `• ${config.ombBotName} 服务 (127.0.0.1:8800)：${bossOk ? '在线正常' : '不可达，请检查 OpenMausBot'}`,
             `• 当前对话上下文：${state.boss_thread_id ? '已连接（可发 /new 重置）' : '新会话'}`,
             `• 当前通道配额：已发 ${state.token_send_count || 0}/${config.ilinkTokenMaxSends} 条`,
             `• 上次保活检查：${keepaliveLabel}（每 ${config.ilinkKeepaliveHours}h）`,
@@ -1105,7 +1105,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
           state.unacknowledged_pushes = [];
           saveState(state);
           await enqueueSend(() =>
-            sendTrackedText('已开启新对话，接下来的消息会作为新上下文发送给 Boss。')
+            sendTrackedText(`已开启新对话，接下来的消息会作为新上下文发送给 ${config.ombBotName}。`)
           ).catch((e) => logger.warn(`Send /new ack failed: ${e.message}`));
           continue;
         }
