@@ -5,15 +5,21 @@ import { cleanMarkdownForWeChat } from './format.js';
 const BOSS_FORWARD_KINDS = new Set(['mention', 'brief', 'incident', 'notice', 'routine-failed']);
 const OTHER_BOT_FORWARD_KINDS = new Set(['incident', 'routine-failed']);
 
-function toSet(wechatThreadIds) {
-  if (wechatThreadIds instanceof Set) return wechatThreadIds;
-  if (Array.isArray(wechatThreadIds)) return new Set(wechatThreadIds.filter(Boolean));
+function toSet(values) {
+  if (values instanceof Set) return values;
+  if (Array.isArray(values)) return new Set(values.filter(Boolean));
   return new Set();
 }
 
-export function shouldForwardNotification(row, bossBotId, wechatThreadIds = new Set()) {
+export function shouldForwardNotification(
+  row,
+  bossBotId,
+  wechatThreadIds = new Set(),
+  extraForwardBotIds = new Set()
+) {
   if (!row) return false;
   const threadSet = toSet(wechatThreadIds);
+  const extraSet = toSet(extraForwardBotIds);
   if (row.bot_id === bossBotId) {
     if (BOSS_FORWARD_KINDS.has(row.kind)) return true;
     if (
@@ -25,23 +31,35 @@ export function shouldForwardNotification(row, bossBotId, wechatThreadIds = new 
     }
     return false;
   }
+  if (extraSet.has(row.bot_id)) {
+    return BOSS_FORWARD_KINDS.has(row.kind);
+  }
   return OTHER_BOT_FORWARD_KINDS.has(row.kind);
 }
 
-export function formatNotificationForWeChat(row, fullText, bossBotId) {
+export function formatNotificationForWeChat(
+  row,
+  fullText,
+  bossBotId,
+  extraForwardBotIds = new Set()
+) {
   const rawBody = typeof row.body === 'string' ? row.body.trim() : '';
   const hydrated = typeof fullText === 'string' ? fullText.trim() : '';
   const text = hydrated.length > rawBody.length ? hydrated : rawBody || row.title || '';
+  const extraSet = toSet(extraForwardBotIds);
 
   if (row.kind === 'incident' || row.kind === 'routine-failed') {
     const botLabel = row.bot_name || '机器人';
     return `【${botLabel} 故障告警】\n${text}`;
   }
-  if (row.bot_id === bossBotId && row.kind === 'brief') {
-    return `【Boss 简报】\n${text}`;
-  }
-  if (row.bot_id === bossBotId && row.kind === 'notice') {
-    return `【Boss 提醒】\n${text}`;
+  if (row.bot_id === bossBotId || extraSet.has(row.bot_id)) {
+    const botLabel = row.bot_name || 'Boss';
+    if (row.kind === 'brief') {
+      return `【${botLabel} 简报】\n${text}`;
+    }
+    if (row.kind === 'notice') {
+      return `【${botLabel} 提醒】\n${text}`;
+    }
   }
   return text;
 }
@@ -75,6 +93,7 @@ export function isMatchingSyncDelivery(row, fullText, recentSyncDeliveries = [])
 export function pollOpenMausBotNotifications({
   dbPath,
   bossBotId,
+  extraForwardBotIds = [],
   lastNotifAt,
   seenIds = [],
   wechatThreadIds = new Set(),
@@ -92,6 +111,7 @@ export function pollOpenMausBotNotifications({
   }
 
   const threadSet = toSet(wechatThreadIds);
+  const extraSet = toSet(extraForwardBotIds);
   let db;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
@@ -133,7 +153,7 @@ export function pollOpenMausBotNotifications({
       }
 
       if (!row.id || seenSet.has(row.id)) continue;
-      if (!shouldForwardNotification(row, bossBotId, threadSet)) continue;
+      if (!shouldForwardNotification(row, bossBotId, threadSet, extraSet)) continue;
 
       let fullText = '';
       if (row.thread_id && typeof row.at === 'number') {
@@ -151,7 +171,7 @@ export function pollOpenMausBotNotifications({
         continue;
       }
 
-      const text = formatNotificationForWeChat(row, fullText, bossBotId);
+      const text = formatNotificationForWeChat(row, fullText, bossBotId, extraSet);
       if (text) {
         items.push({
           id: row.id,

@@ -63,6 +63,14 @@ export function loadConfig() {
   const ombBaseUrl = assertLoopbackUrl(process.env.OMB_BASE_URL || 'http://127.0.0.1:8800');
   const ombBotId = (process.env.OMB_BOT_ID || '').trim();
   const ombBotApiKey = (process.env.OMB_BOT_API_KEY || '').trim();
+  const ombExtraForwardBotIds = Array.from(
+    new Set(
+      String(process.env.OMB_EXTRA_FORWARD_BOT_IDS || '')
+        .split(',')
+        .map((id) => id.trim())
+        .filter((id) => id && id !== ombBotId)
+    )
+  );
 
   if (!ombBotId) throw new Error('OMB_BOT_ID is required in .env');
   if (!ombBotApiKey || ombBotApiKey === 'your_omb_bot_api_key_here') {
@@ -83,6 +91,7 @@ export function loadConfig() {
     ombBaseUrl,
     ombBotId,
     ombBotApiKey,
+    ombExtraForwardBotIds,
     ombWaitSeconds: Math.min(300, intEnv('OMB_WAIT_SECONDS', 50)),
     ombPollIntervalMs: Math.max(500, intEnv('OMB_POLL_INTERVAL_MS', 2000)),
     ombStreamPollMs: Math.max(400, intEnv('OMB_STREAM_POLL_MS', 1000)),

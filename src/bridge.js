@@ -895,6 +895,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
       const { items, lastNotifAt } = pollOpenMausBotNotifications({
         dbPath: config.ombMessagesDbPath,
         bossBotId: config.ombBotId,
+        extraForwardBotIds: config.ombExtraForwardBotIds,
         lastNotifAt: state.last_notif_at,
         seenIds: state.seen_notif_ids,
         wechatThreadIds: wechatThreads,
@@ -934,7 +935,7 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
   }, config.ombWatchIntervalMs);
 
   logger.info(
-    `WeChat ↔ Boss bridge started (owner=${creds.ilink_user_id}, boss=${config.ombBotId}, daemon=${isDaemon})`
+    `WeChat ↔ Boss bridge started (owner=${creds.ilink_user_id}, boss=${config.ombBotId}, extraForward=${config.ombExtraForwardBotIds.join(',') || 'none'}, daemon=${isDaemon})`
   );
 
   while (!stopped) {

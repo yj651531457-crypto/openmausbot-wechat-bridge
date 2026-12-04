@@ -612,3 +612,54 @@ test('assertSafeOutboundPath blocks credentials.bin', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('omb-watcher forwards brief/notice/mention from extraForwardBotIds while ignoring unrelated done', () => {
+  const wechatBotId = 'wechat-bot-1';
+  const bossBotId = 'boss-chief-1';
+  const extraIds = [bossBotId];
+
+  assert.equal(
+    shouldForwardNotification({ kind: 'brief', bot_id: bossBotId }, wechatBotId, new Set(), extraIds),
+    true
+  );
+  assert.equal(
+    shouldForwardNotification({ kind: 'notice', bot_id: bossBotId }, wechatBotId, new Set(), extraIds),
+    true
+  );
+  assert.equal(
+    shouldForwardNotification({ kind: 'mention', bot_id: bossBotId }, wechatBotId, new Set(), extraIds),
+    true
+  );
+  assert.equal(
+    shouldForwardNotification(
+      { kind: 'done', bot_id: bossBotId, thread_id: 'boss-desktop-thread' },
+      wechatBotId,
+      new Set(['wx-thread-1']),
+      extraIds
+    ),
+    false
+  );
+  assert.equal(
+    shouldForwardNotification({ kind: 'brief', bot_id: 'other-worker' }, wechatBotId, new Set(), extraIds),
+    false
+  );
+
+  assert.equal(
+    formatNotificationForWeChat(
+      { kind: 'brief', bot_id: bossBotId, bot_name: 'Boss', body: '邮件巡检摘要' },
+      '',
+      wechatBotId,
+      extraIds
+    ),
+    '【Boss 简报】\n邮件巡检摘要'
+  );
+  assert.equal(
+    formatNotificationForWeChat(
+      { kind: 'notice', bot_id: wechatBotId, bot_name: 'WeChatBot', body: '提醒内容' },
+      '',
+      wechatBotId,
+      extraIds
+    ),
+    '【WeChatBot 提醒】\n提醒内容'
+  );
+});
