@@ -403,6 +403,14 @@ test('parseProactiveReply, collectContextFeeds, and hasActiveProactiveTasks work
     silent: false,
     text: '刚看完今天的新闻',
   });
+  assert.deepEqual(
+    parseProactiveReply('[SILENT]\n\n都十二点半了还没动静呢', { canMessageUser: true }),
+    { silent: false, text: '都十二点半了还没动静呢' }
+  );
+  assert.deepEqual(
+    parseProactiveReply('[SILENT]\n\n都十二点半了还没动静呢', { canMessageUser: false }),
+    { silent: true, text: '' }
+  );
 
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-ws-'));
   try {

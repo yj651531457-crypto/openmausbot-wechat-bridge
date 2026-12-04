@@ -768,7 +768,15 @@ export async function runBridge(config, creds, logger, { isDaemon = false } = {}
       }
       saveState(state);
 
-      const parsed = parseProactiveReply(result.reply);
+      const rawTrimmed = typeof result.reply === 'string' ? result.reply.trim() : '';
+      const parsed = parseProactiveReply(result.reply, {
+        canMessageUser: gate.canMessageUser,
+      });
+      if (!parsed.silent && /^(?:\[SILENT\]|<SILENT>|HEARTBEAT_OK\b)/i.test(rawTrimmed)) {
+        logger.warn(
+          `Stripped leading silent marker from proactive reply (mode=${gate.mode}, chars=${parsed.text.length})`
+        );
+      }
       if (parsed.silent) {
         logger.info(`Proactive wakeup completed silently (mode=${gate.mode})`);
         if (force && state.context_token) {

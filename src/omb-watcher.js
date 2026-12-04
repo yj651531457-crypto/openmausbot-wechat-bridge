@@ -37,6 +37,9 @@ export function shouldForwardNotification(
   return OTHER_BOT_FORWARD_KINDS.has(row.kind);
 }
 
+const SILENT_ONLY_RE = /^(?:\[SILENT\]|<SILENT>|HEARTBEAT_OK)\s*$/i;
+const SILENT_PREFIX_RE = /^(?:\[SILENT\]|<SILENT>|HEARTBEAT_OK\b)\s*/i;
+
 export function formatNotificationForWeChat(
   row,
   fullText,
@@ -45,7 +48,8 @@ export function formatNotificationForWeChat(
 ) {
   const rawBody = typeof row.body === 'string' ? row.body.trim() : '';
   const hydrated = typeof fullText === 'string' ? fullText.trim() : '';
-  const text = hydrated.length > rawBody.length ? hydrated : rawBody || row.title || '';
+  const rawText = hydrated.length > rawBody.length ? hydrated : rawBody || row.title || '';
+  const text = rawText.replace(SILENT_PREFIX_RE, '').trim();
   const extraSet = toSet(extraForwardBotIds);
 
   if (row.kind === 'incident' || row.kind === 'routine-failed') {
@@ -163,7 +167,7 @@ export function pollOpenMausBotNotifications({
         }
       }
 
-      if (/^(?:\[SILENT\]|<SILENT>|HEARTBEAT_OK\b)/i.test((fullText || row.body || '').trim())) {
+      if (SILENT_ONLY_RE.test((fullText || row.body || '').trim())) {
         continue;
       }
 

@@ -212,9 +212,9 @@ export function buildProactivePrompt({
     '请按你的 `proactive-duet` 技能与 `SOUL.md` 执行本次自主唤醒：',
     '1. 读取工作区中的 `STATE.md` 和 `PROACTIVE.md`；如有需要，可调用 OpenMausBot 原生工具（如 `list_bots`、`trigger_info`、`session_search`）了解最新动态。',
     '2. 先独立完成安全准备工作（查资料、整理待办、起草回复或方案、跟进下级异常）并更新 `PROACTIVE.md` 与 `STATE.md`。不可逆或对外高危操作必须先征求确认。',
-    '3. 决定是否主动给对方发微信：',
-    '   - 若 `CAN_MESSAGE_USER` 为 false，或此时没有值得说的新进展/自然生活话题，请**严格只回复** `[SILENT]`。',
-    '   - 若决定开口，直接输出要发到微信的自然聊天内容（短段落、空行分段、禁止报告腔与模板开场白，不要追问为什么没回），**不要**重复调用 `push.js` 或 `message_person`。',
+    '3. 决定是否主动给对方发微信（二选一，严禁混写）：',
+    '   - 不发微信（`CAN_MESSAGE_USER` 为 false，或无值得说的新进展/自然话题）：**严格只输出** `[SILENT]`，不要附带任何解释或正文。',
+    '   - 要发微信（`CAN_MESSAGE_USER` 为 true 且决定开口）：**直接输出**要发到微信的自然聊天内容（短段落、空行分段、禁止报告腔与模板开场白，不要追问为什么没回），**绝对不要**在开头或任何位置加 `[SILENT]`，也**不要**重复调用 `push.js` 或 `message_person`。',
   ];
 
   if (feedsText) {
@@ -224,11 +224,21 @@ export function buildProactivePrompt({
   return lines.join('\n');
 }
 
-export function parseProactiveReply(rawReply) {
+const SILENT_ONLY_RE = /^(?:\[SILENT\]|<SILENT>|HEARTBEAT_OK)\s*$/i;
+const SILENT_PREFIX_RE = /^(?:\[SILENT\]|<SILENT>|HEARTBEAT_OK\b)\s*/i;
+
+export function parseProactiveReply(rawReply, { canMessageUser = true } = {}) {
   const trimmed = typeof rawReply === 'string' ? rawReply.trim() : '';
-  if (!trimmed) return { silent: true, text: '' };
-  if (/^(?:\[SILENT\]|<SILENT>|HEARTBEAT_OK\b)/i.test(trimmed)) {
+  if (!trimmed || SILENT_ONLY_RE.test(trimmed)) {
     return { silent: true, text: '' };
+  }
+  if (!canMessageUser) {
+    return { silent: true, text: '' };
+  }
+  if (SILENT_PREFIX_RE.test(trimmed)) {
+    const stripped = trimmed.replace(SILENT_PREFIX_RE, '').trim();
+    if (!stripped) return { silent: true, text: '' };
+    return { silent: false, text: stripped };
   }
   return { silent: false, text: trimmed };
 }
