@@ -36,7 +36,7 @@ import {
   parseProactiveReply,
 } from '../src/proactive.js';
 import { prependPushContext } from '../src/push-context.js';
-import { drainOutboxFiles, enqueueOutboxMessage } from '../src/storage.js';
+import { acquireInstanceLock, drainOutboxFiles, enqueueOutboxMessage } from '../src/storage.js';
 
 test('cleanMarkdownForWeChat strips headings, bold, links, and code fences cleanly', () => {
   const input = [
@@ -662,4 +662,32 @@ test('omb-watcher forwards brief/notice/mention from extraForwardBotIds while ig
     ),
     '【WeChatBot 提醒】\n提醒内容'
   );
+});
+
+test('acquireInstanceLock prevents duplicate live locks and reclaims stale dead-pid locks', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-lock-'));
+  const lockFile = path.join(tmpDir, 'bridge.lock');
+  try {
+    // Stale lock from dead PID should be reclaimed
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: 99999999 }), 'utf8');
+    const first = acquireInstanceLock(lockFile);
+    assert.equal(first.ok, true);
+
+    // Live lock held by another PID should block acquisition
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.ppid || 4 }), 'utf8');
+    const blocked = acquireInstanceLock(lockFile);
+    assert.equal(blocked.ok, false);
+    assert.ok(blocked.holderPid > 0);
+
+    // Restore ownership to current process and release cleanly
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid }), 'utf8');
+    first.release();
+    assert.equal(fs.existsSync(lockFile), false);
+
+    const reacquired = acquireInstanceLock(lockFile);
+    assert.equal(reacquired.ok, true);
+    reacquired.release();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

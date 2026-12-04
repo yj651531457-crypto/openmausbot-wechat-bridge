@@ -7,6 +7,7 @@ import { DATA_DIR, MEDIA_DIR, OUTBOX_DIR } from './config.js';
 
 const CREDENTIALS_FILE = path.join(DATA_DIR, 'credentials.json');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const LOCK_FILE = path.join(DATA_DIR, 'bridge.lock');
 const LOG_FILE = path.join(DATA_DIR, 'bridge.log');
 const LOG_BACKUP_FILE = path.join(DATA_DIR, 'bridge.log.1');
 const EXPIRED_NOTICE_FILE = path.join(DATA_DIR, 'SESSION_EXPIRED.txt');
@@ -20,6 +21,64 @@ export function ensureDataDirs() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(MEDIA_DIR, { recursive: true });
   fs.mkdirSync(OUTBOX_DIR, { recursive: true });
+}
+
+export function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function acquireInstanceLock(lockFile = LOCK_FILE) {
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  const payload = JSON.stringify({
+    pid: process.pid,
+    started_at: new Date().toISOString(),
+  });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(lockFile, payload, { flag: 'wx', encoding: 'utf8' });
+      return {
+        ok: true,
+        lockFile,
+        release() {
+          try {
+            if (!fs.existsSync(lockFile)) return;
+            const current = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+            if (current?.pid === process.pid) {
+              fs.unlinkSync(lockFile);
+            }
+          } catch {
+            // Ignore lock cleanup failure on exit
+          }
+        },
+      };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      let holderPid = 0;
+      try {
+        const existing = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+        holderPid = Number(existing?.pid) || 0;
+      } catch {
+        holderPid = 0;
+      }
+      if (holderPid > 0 && holderPid !== process.pid && isProcessAlive(holderPid)) {
+        return { ok: false, holderPid, lockFile };
+      }
+      try {
+        fs.unlinkSync(lockFile);
+      } catch {
+        // Retry wx or fail on next attempt
+      }
+    }
+  }
+
+  return { ok: false, holderPid: 0, lockFile };
 }
 
 /**
